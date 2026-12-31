@@ -406,6 +406,9 @@ class Simulation:
            normalize_pressure_result:bool=True, pressure_return_best_result:bool=False,
            advect_passive_scalar:bool=True, pressure_time_step_normalized:bool=False, #advect_velocity:bool=True,
            velocity_corrector="FD", non_orthogonal:bool=True,
+           time_scheme:str="EULER", # "EULER": implicit, 1st order, strongly dissipative for turbulence. "BDF2": implicit, 2nd order
+           pressure_predictor:bool=False, # use the pressure gradient of the last step in the velocity predictor. Reduces the splitting error.
+           incremental_pressure:bool=False, # apply the smoothing of the collocated grid only to the change of the pressure. Reduces the numerical dissipation.
            differentiable:bool=False, exclude_advection_solve_gradients:bool=False, exclude_pressure_solve_gradients:bool=False,
            log_dir:str=None, log_interval:int=0, log_images:bool=True, log_vtk:bool=False, norm_vel:bool=False, block_layout=None, output_mode3D:str="slice", log_fn=None,
            output_resampling_coords=None, output_resampling_shape=None, output_resampling_fill_max_steps=0,
@@ -420,6 +423,8 @@ class Simulation:
         
         self.non_orthogonal = non_orthogonal
         
+        self.reset_time_history()
+        self.time_scheme = time_scheme
         self.time_step = time_step
         self.substeps = substeps
         self.corrector_steps = corrector_steps
@@ -465,6 +470,8 @@ class Simulation:
         self.save_domain_name = save_domain_name
         
         self.differentiable = differentiable
+        self.pressure_predictor = pressure_predictor
+        self.incremental_pressure = incremental_pressure
 
         self.exclude_advection_solve_gradients = exclude_advection_solve_gradients
         self.exclude_pressure_solve_gradients = exclude_pressure_solve_gradients
@@ -561,7 +568,8 @@ class Simulation:
     
     def __check_differentiable(self):
         if self.differentiable:
-            pass
+            if getattr(self, "pressure_predictor", False): raise NotImplementedError("pressure_predictor has no backwards pass.")
+            if getattr(self, "incremental_pressure", False): raise NotImplementedError("incremental_pressure has no backwards pass.")
             # if self.non_orthogonal: raise NotImplementedError("Differentiability is only implemented for orthogonal mode.")
             # if not self.pressure_time_step_normalized: raise NotImplementedError("Differentiable mode expects pressure to the time step normalized.")
     
@@ -593,6 +601,169 @@ class Simulation:
         if not isinstance(time_step, numbers.Real): raise TypeError("time_step must be float.")
         self.__time_step = time_step
         
+    @property
+    def time_scheme(self):
+        return self.__time_scheme
+    @time_scheme.setter
+    def time_scheme(self, time_scheme):
+        if not time_scheme in ("EULER", "BDF2"): raise ValueError("time_scheme must be 'EULER' or 'BDF2'.")
+        self.__time_scheme = time_scheme
+    
+    @property
+    def pressure_predictor(self):
+        return self.__pressure_predictor
+    @pressure_predictor.setter
+    def pressure_predictor(self, pressure_predictor):
+        if not isinstance(pressure_predictor, bool): raise TypeError("pressure_predictor must be bool.")
+        if pressure_predictor and self.differentiable: raise NotImplementedError("pressure_predictor has no backwards pass.")
+        self.__pressure_predictor = pressure_predictor
+    
+    @property
+    def incremental_pressure(self):
+        return self.__incremental_pressure
+    @incremental_pressure.setter
+    def incremental_pressure(self, incremental_pressure):
+        if not isinstance(incremental_pressure, bool): raise TypeError("incremental_pressure must be bool.")
+        if incremental_pressure and self.differentiable: raise NotImplementedError("incremental_pressure has no backwards pass.")
+        self.__incremental_pressure = incremental_pressure
+    
+    def reset_time_history(self):
+        """Forget the previous time levels, the next step is an implicit Euler step without pressure predictor.
+        Has to be called if the velocity, scalar, or pressure of the blocks is changed in-place between steps, replacing the tensors is detected."""
+        self.__time_history = None
+        self.__pressure_time_step = None # time step of the pressure on the blocks, None if it is not a pressure from a simulation step
+    
+    def __get_varying_boundaries(self):
+        return [bound for block in self.domain.getBlocks() for bound in (block.getBoundary(i) for i in range(2*self.domain.getSpatialDims()))
+            if isinstance(bound, PISOtorch.FixedBoundary) and not bound.isVelocityStatic]
+    
+    def state_dict(self):
+        """
+        Everything needed to continue the simulation: velocity, pressure and passive scalar of the blocks, varying boundary velocities (outflow), the previous time level (BDF2) and the time.
+        Use with torch.save(). Does not include the setup, i.e. grid, viscosity and boundary types, nor the state of any prep_fn.
+        """
+        cpu = lambda ts: None if ts is None else [None if t is None else t.detach().cpu().clone() for t in ts]
+        blocks, history = self.domain.getBlocks(), self.__time_history
+        if history is not None and history["ids"]!=self.__get_block_data_ids(): history = None
+        return {"total_step": self.total_step, "total_time": self.total_time, "pressure_time_step": self.__pressure_time_step,
+            "velocity": cpu([block.velocity for block in blocks]), "pressure": cpu([block.pressure for block in blocks]),
+            "scalar": cpu([block.passiveScalar if block.hasPassiveScalar() else None for block in blocks]),
+            "boundary_velocity": cpu([bound.velocity for bound in self.__get_varying_boundaries()]),
+            "history": None if history is None else {"velocity": cpu(history["velocity"]), "scalar": cpu(history["scalar"]), "time_step": history["time_step"]}}
+    
+    def load_state_dict(self, state):
+        """continue from the result of state_dict(). The domain has to have the same setup and has to be prepared (PrepareSolve)"""
+        blocks, bounds = self.domain.getBlocks(), self.__get_varying_boundaries()
+        gpu = lambda ts: None if ts is None else [None if t is None else t.to(blocks[0].velocity.device).contiguous() for t in ts]
+        if len(state["velocity"])!=len(blocks) or len(state["boundary_velocity"])!=len(bounds): raise ValueError("The state is from a different domain.")
+        for block, velocity, pressure, scalar in zip(blocks, gpu(state["velocity"]), gpu(state["pressure"]), gpu(state["scalar"])):
+            block.setVelocity(velocity)
+            block.setPressure(pressure)
+            if scalar is not None: block.setPassiveScalar(scalar)
+        for bound, velocity in zip(bounds, gpu(state["boundary_velocity"])):
+            bound.setVelocity(velocity)
+        self.domain.UpdateDomainData()
+        self.__pressure_time_step = state["pressure_time_step"]
+        self.__time_history = None
+        if state["history"] is not None:
+            h = state["history"]
+            self.__time_history = {"velocity": gpu(h["velocity"]), "scalar": gpu(h["scalar"]), "time_step": h["time_step"], "ids": self.__get_block_data_ids()}
+        self.total_step, self.total_time = state["total_step"], state["total_time"]
+    
+    @staticmethod
+    def __get_tensor_id(tensor):
+        return None if tensor is None else (tensor.data_ptr(), tensor._version)
+    
+    def __get_block_data_ids(self):
+        return [(self.__get_tensor_id(block.velocity), self.__get_tensor_id(block.passiveScalar) if block.hasPassiveScalar() else None) for block in self.domain.getBlocks()]
+    
+    def __begin_time_scheme(self, time_step):
+        """
+        BDF2 with variable time step: a0*u^n+1 - a1*u^n + a2*u^n-1 = dt*F(u^n+1), where the advecting velocity is extrapolated to t^n+1.
+        This is an implicit Euler step with the time step dt/a0 from the old velocity (a1*u^n - a2*u^n-1)/a0, so the existing kernels can be used as they are.
+        Sets the extrapolated velocity (for the fluxes) and the old scalar on the blocks.
+        returns the time step to use for the kernels and the old velocity. The latter has to be set after the advection matrix is built.
+        """
+        if self.time_scheme=="EULER":
+            return time_step, None
+        
+        blocks = self.domain.getBlocks()
+        with_scalar = self.advect_passive_scalar and self.domain.hasPassiveScalar()
+        velocity = [block.velocity for block in blocks]
+        scalar = [block.passiveScalar for block in blocks] if with_scalar else None
+        history = self.__time_history
+        dt = ntonp(time_step)[0]
+        self.__time_history = {"velocity": velocity, "scalar": scalar, "time_step": dt}
+        
+        if history is None or history["ids"]!=self.__get_block_data_ids() or (with_scalar and history["scalar"] is None):
+            # first step. The current tensors are kept for the next step, and the result will be written to the tensors of the blocks
+            for i, block in enumerate(blocks):
+                block.setVelocity(velocity[i].clone())
+                if with_scalar: block.setPassiveScalar(scalar[i].clone())
+            return time_step, None
+        
+        r = float(dt/history["time_step"])
+        a0, a1, a2 = (1+2*r)/(1+r), 1+r, r*r/(1+r)
+        velocity_old = [(a1*u - a2*u_prev)/a0 for u, u_prev in zip(velocity, history["velocity"])]
+        for i, block in enumerate(blocks):
+            block.setVelocity((1+r)*velocity[i] - r*history["velocity"][i])
+            if with_scalar: block.setPassiveScalar((a1*scalar[i] - a2*history["scalar"][i])/a0)
+        return time_step/a0, velocity_old
+    
+    def __set_old_velocity(self, velocity_old):
+        if velocity_old is not None:
+            for block, velocity in zip(self.domain.getBlocks(), velocity_old):
+                block.setVelocity(velocity)
+            self.domain.UpdateDomainData()
+    
+    def __end_time_scheme(self, time_step):
+        if self.__time_history is not None:
+            self.__time_history["ids"] = self.__get_block_data_ids()
+        self.__pressure_time_step = ntonp(time_step)[0]
+    
+    def __add_pressure_predictor(self):
+        """subtract the gradient of the last pressure from the RHS of the velocity predictor. It is replaced by the new one in the corrector steps."""
+        if self.pressure_predictor and self.__pressure_time_step is not None:
+            gradient = PISOtorch.ComputePressureGradient(self.domain, False, 0)
+            if self.pressure_time_step_normalized: gradient = gradient*float(self.__pressure_time_step)
+            self.domain.setVelocityRHS(self.domain.velocityRHS - gradient)
+            self.domain.UpdateDomainData()
+    
+    def __get_incremental_pressure_rhs(self, time_step, non_ortho_flags, use_face_transform):
+        """
+        The pressure matrix P is a compact Laplacian, while the divergence of the interpolated pressure gradient that corrects the velocity is a wide one, D(G p/A).
+        The difference (P - D 1/A G)p keeps the pressure smooth on the collocated grid, but it also leaves a divergence of the velocity ~ dt*h^2*laplace^2(p) and dissipates kinetic energy.
+        Adding (P - D 1/A G)p_old to the RHS of the pressure equation limits it to the change of the pressure in this step.
+        """
+        if not self.incremental_pressure or self.__pressure_time_step is None: return None
+        domain = self.domain
+        norm = float(self.__pressure_time_step)/float(time_step) if self.pressure_time_step_normalized else 1
+        p_old = torch.cat([block.pressure.reshape(-1) for block in domain.getBlocks()])
+        gradient = PISOtorch.ComputePressureGradient(domain, False, 0)
+        P = domain.P
+        rows = torch.repeat_interleave(torch.arange(P.getRows(), device=p_old.device), torch.diff(P.row.long()))
+        Pp = torch.zeros_like(p_old).index_add_(0, rows, P.value*p_old[P.index.long()])
+        rhs, rhs_div = domain.pressureRHS, domain.pressureRHSdiv # might be needed by the caller
+        domain.setPressureResult(p_old)
+        def divergence(flux, flags):
+            domain.setPressureRHS(flux.contiguous())
+            domain.CreatePressureRHSdiv()
+            domain.UpdateDomainData()
+            PISOtorch.SetupPressureRHSdiv(domain, time_step, flags, use_face_transform, timeStepNorm=False)
+            return domain.pressureRHSdiv.clone()
+        flux = gradient.reshape(domain.getSpatialDims(), -1)/domain.A
+        # the flux through the boundaries is part of both and cancels
+        result = (Pp + divergence(-flux.reshape(rhs.shape), 0) - divergence(torch.zeros_like(rhs), non_ortho_flags))*norm
+        domain.setPressureRHS(rhs)
+        domain.setPressureRHSdiv(rhs_div)
+        domain.UpdateDomainData()
+        return result
+    
+    def __add_incremental_pressure_rhs(self, incremental_rhs):
+        if incremental_rhs is not None:
+            self.domain.setPressureRHSdiv(self.domain.pressureRHSdiv + incremental_rhs)
+            self.domain.UpdateDomainData()
+    
     def __get_time_step_torch(self):
         self._check_domain()
         return torch.tensor([self.__time_step], device=cpu_device, dtype=self.__get_dtype())
@@ -994,6 +1165,7 @@ class Simulation:
         
         domain = self.domain
         non_ortho_flags = self.__non_ortho_flags
+        self.reset_time_history() # changes the velocity in-place, and the resulting pressure is no physical pressure
         # overwrite time step and A
         time_step = torch.tensor([1], device=cpu_device, dtype=domain.A.dtype)
         domain.setA(torch.ones_like(domain.A))
@@ -1079,6 +1251,7 @@ class Simulation:
                     last_vel = domain.velocityResult.clone().detach()
                 
                 self._run_prep_fn("PRE", domain=domain, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
+                scheme_time_step, velocity_old = self.__begin_time_scheme(time_step) # same as time_step and None for the Euler scheme
                 domain.UpdateDomainData()
                 
                 advection_matrix_for_velocity = False
@@ -1097,18 +1270,18 @@ class Simulation:
                         #    domain.setViscosity(self.density_viscosity)
                         #    advection_matrix_for_velocity = False
                         
-                        #self.__backend.SetupAdvectionMatrix(domain, time_step, non_ortho_flags)
+                        #self.__backend.SetupAdvectionMatrix(domain, scheme_time_step, non_ortho_flags)
                         if split_scalar_channels:
                             matrices = [] # pre-compute all matrices to avoid re-computation during non-ortho steps
                             for channel in range(scalar_channels):
-                                self.__backend.SetupAdvectionMatrix(domain, time_step, non_ortho_flags, forPassiveScalar=True, passiveScalarChannel=channel)
+                                self.__backend.SetupAdvectionMatrix(domain, scheme_time_step, non_ortho_flags, forPassiveScalar=True, passiveScalarChannel=channel)
                                 matrices.append(domain.C.clone())
                         else:
-                            self.__backend.SetupAdvectionMatrix(domain, time_step, non_ortho_flags, forPassiveScalar=True, passiveScalarChannel=0)
+                            self.__backend.SetupAdvectionMatrix(domain, scheme_time_step, non_ortho_flags, forPassiveScalar=True, passiveScalarChannel=0)
                         
                         if not self.non_orthogonal: # orthogonal version with gradient/backprop support
                             
-                            self.__backend.SetupAdvectionScalar(domain, time_step, 0)
+                            self.__backend.SetupAdvectionScalar(domain, scheme_time_step, 0)
                             
                             self._run_prep_fn("POST_SCALAR_SETUP", domain=domain, no_step=0, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
                             
@@ -1132,7 +1305,7 @@ class Simulation:
                             self.__backend.CopyScalarResultFromBlocks(domain) # needed for non-ortho components on RHS
                             
                             for no_step in range(self.advect_non_ortho_steps):
-                                self.__backend.SetupAdvectionScalar(domain, time_step, non_ortho_flags)
+                                self.__backend.SetupAdvectionScalar(domain, scheme_time_step, non_ortho_flags)
                                 
                                 self._run_prep_fn("POST_SCALAR_SETUP", domain=domain, no_step=no_step, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
                                 
@@ -1178,10 +1351,12 @@ class Simulation:
                     #    domain.setViscosity(viscosity)
                     
                     if not advection_matrix_for_velocity:
-                        self.__backend.SetupAdvectionMatrix(domain, time_step, non_ortho_flags)
+                        self.__backend.SetupAdvectionMatrix(domain, scheme_time_step, non_ortho_flags)
                     
                     if not self.non_orthogonal: # orthogonal version with gradient/backprop support
-                        self.__backend.SetupAdvectionVelocity(domain, time_step, 0, apply_pressure_gradient)
+                        self.__set_old_velocity(velocity_old)
+                        self.__backend.SetupAdvectionVelocity(domain, scheme_time_step, 0, apply_pressure_gradient)
+                        self.__add_pressure_predictor()
 
                         self._run_prep_fn("POST_VELOCITY_SETUP", domain=domain, no_step=0, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
                         
@@ -1195,9 +1370,11 @@ class Simulation:
                         
                     else:
                         self.__backend.CopyVelocityResultFromBlocks(domain) # needed for non-ortho components on RHS
+                        self.__set_old_velocity(velocity_old)
                         
                         for no_step in range(self.advect_non_ortho_steps):
-                            self.__backend.SetupAdvectionVelocity(domain, time_step, non_ortho_flags, apply_pressure_gradient)
+                            self.__backend.SetupAdvectionVelocity(domain, scheme_time_step, non_ortho_flags, apply_pressure_gradient)
+                            self.__add_pressure_predictor()
 
                             self._run_prep_fn("POST_VELOCITY_SETUP", domain=domain, no_step=no_step, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
                             
@@ -1225,11 +1402,14 @@ class Simulation:
                 if self._check_stop():
                     break
                 
+                incremental_rhs = None
                 for cstep in range(self.corrector_steps):
                     with SAMPLE("corrector step"):
                         
                         if not self.non_orthogonal: # orthogonal version with gradient/backprop support
-                            self.__backend.SetupPressureCorrection(domain, time_step, 0, pressure_use_face_transform, timeStepNorm=self.pressure_time_step_normalized)
+                            self.__backend.SetupPressureCorrection(domain, scheme_time_step, 0, pressure_use_face_transform, timeStepNorm=self.pressure_time_step_normalized)
+                            if cstep==0: incremental_rhs = self.__get_incremental_pressure_rhs(scheme_time_step, 0, pressure_use_face_transform)
+                            self.__add_incremental_pressure_rhs(incremental_rhs)
                             
                             self._run_prep_fn("POST_PRESSURE_SETUP", domain=domain, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
                             
@@ -1248,17 +1428,19 @@ class Simulation:
                             self._run_prep_fn("POST_PRESSURE_RESULT", domain=domain, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
                             
                         else: # non-ortho version
-                            self.__backend.SetupPressureMatrix(domain, time_step, non_ortho_flags, pressure_use_face_transform)
+                            self.__backend.SetupPressureMatrix(domain, scheme_time_step, non_ortho_flags, pressure_use_face_transform)
+                            if cstep==0: incremental_rhs = self.__get_incremental_pressure_rhs(scheme_time_step, non_ortho_flags, pressure_use_face_transform)
                             
                             for pstep in range(self.pressure_non_ortho_steps):
-                                #self.__backend.SetupPressureCorrection(domain, time_step, non_ortho_flags)
+                                #self.__backend.SetupPressureCorrection(domain, scheme_time_step, non_ortho_flags)
                                 if pstep==0:
                                     # build rhs (vector field) (and div(rhs) + non-ortho)
-                                    self.__backend.SetupPressureRHS(domain, time_step, non_ortho_flags, pressure_use_face_transform, timeStepNorm=self.pressure_time_step_normalized)
+                                    self.__backend.SetupPressureRHS(domain, scheme_time_step, non_ortho_flags, pressure_use_face_transform, timeStepNorm=self.pressure_time_step_normalized)
                                     #self._run_prep_fn("POST_PRESSURE_RHS", domain=domain, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
                                 else:
                                     # build only div(rhs) + non-ortho from existing rhs vector field
-                                    self.__backend.SetupPressureRHSdiv(domain, time_step, non_ortho_flags, pressure_use_face_transform, timeStepNorm=self.pressure_time_step_normalized)
+                                    self.__backend.SetupPressureRHSdiv(domain, scheme_time_step, non_ortho_flags, pressure_use_face_transform, timeStepNorm=self.pressure_time_step_normalized)
+                                self.__add_incremental_pressure_rhs(incremental_rhs)
 
                                 self._run_prep_fn("POST_PRESSURE_SETUP", domain=domain, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
                                 
@@ -1302,7 +1484,7 @@ class Simulation:
 
                         self.__backend.CopyPressureResultToBlocks(domain)
 
-                        self.__backend.CorrectVelocity(domain, time_step, version=vcv, timeStepNorm=self.pressure_time_step_normalized) #vcv
+                        self.__backend.CorrectVelocity(domain, scheme_time_step, version=vcv, timeStepNorm=self.pressure_time_step_normalized) #vcv
 
                         self._run_prep_fn("POST_VELOCITY_CORRECTION", domain=domain, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
                             
@@ -1310,6 +1492,7 @@ class Simulation:
                             break
                 
                 self.__backend.CopyVelocityResultToBlocks(domain)
+                self.__end_time_scheme(scheme_time_step)
 
                 self._run_prep_fn("POST", domain=domain, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
                 

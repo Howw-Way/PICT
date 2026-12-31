@@ -313,10 +313,13 @@ __device__ RowMeta getCSRMatrixRowEndOffsetFromBlockBoundaries3D(const int flatP
 
 template<typename scalar_t>
 __device__ inline
-index_t computeConnectedDir(const index_t dir, const index_t boundaryDim, const ConnectedBoundaryGPU<scalar_t> *p_cb, const DomainGPU<scalar_t> &domain){
-	
+index_t computeConnectedDir(const index_t dir, const index_t boundaryFace, const ConnectedBoundaryGPU<scalar_t> *p_cb, const DomainGPU<scalar_t> &domain){
+	// dir: direction in the current block, boundaryFace: the face of the current block with the connection p_cb. returns the same direction in the connected block.
 	const index_t dirAxis = axisFromBound(dir);
-	const index_t dirRelativeToConnection = getAxisRelativeToOther(dirAxis, boundaryDim, domain.numDims);
+	const index_t dirRelativeToConnection = getAxisRelativeToOther(dirAxis, axisFromBound(boundaryFace), domain.numDims);
+	
+	// axes.a[0] is the face of the connected block. Going through the boundary enters the connected block there, i.e. in the opposite direction of that face.
+	if(dirRelativeToConnection==0){ return dir==boundaryFace ? invertBound(p_cb->axes.a[0]) : p_cb->axes.a[0]; }
 	
 	// p_cb->axes uses the same format as face indexing, but the isUpper-bit means that the connection is inverted.
 	return p_cb->axes.a[dirRelativeToConnection] ^ boundIsUpper(dir);
@@ -452,7 +455,7 @@ NeighborCellInfo<scalar_t> resolveNeighborCell(const I4 &pos, const index_t dir,
 				info.cell.p_block = domain.blocks + p_cb->connectedGridIndex;
 				info.cell.pos = computeConnectedPos(pos, axis, p_cb, domain);
 				for(index_t dim=0; dim<domain.numDims; ++dim){
-					info.axisMapping.a[dim]=computeConnectedDir(info.axisMapping.a[dim], axis, p_cb, domain);
+					info.axisMapping.a[dim]=computeConnectedDir(info.axisMapping.a[dim], dir, p_cb, domain);
 				}
 				break;
 			}
@@ -1399,7 +1402,9 @@ __device__ inline Vector<scalar_t, DIMS> getLaplaceCoefficientsSingleAxisNeighbo
 		const Vector<scalar_t, DIMS> metricMapped = p_T->Minv.v[axisMapped];
 		for(index_t c1=0; c1<DIMS; ++c1){
 			const index_t c1Mapped = axisFromBound(cellInfo.axisMapping.a[c1]);
-			coefficients.a[c1] = det*dot(p_T->Minv.v[c1Mapped], metricMapped);
+			// the coefficient changes its sign if one of the two axes is inverted in the connected block
+			const bool isInverted = boundIsUpper(cellInfo.axisMapping.a[axis]) != boundIsUpper(cellInfo.axisMapping.a[c1]);
+			coefficients.a[c1] = (isInverted ? -det : det)*dot(p_T->Minv.v[c1Mapped], metricMapped);
 		}
 		return coefficients;
 		
@@ -1441,7 +1446,9 @@ __device__ inline Vector<scalar_t, DIMS> getLaplaceCoefficientsSingleAxisNeighbo
 		const Vector<scalar_t, DIMS> metricMapped = p_T->Minv.v[axisMapped];
 		for(index_t c1=0; c1<DIMS; ++c1){
 			const index_t c1Mapped = axisFromBound(cellInfo.axisMapping.a[c1]);
-			coefficients.a[c1] = det*dot(p_T->Minv.v[c1Mapped], metricMapped);
+			// the coefficient changes its sign if one of the two axes is inverted in the connected block
+			const bool isInverted = boundIsUpper(cellInfo.axisMapping.a[axis]) != boundIsUpper(cellInfo.axisMapping.a[c1]);
+			coefficients.a[c1] = (isInverted ? -det : det)*dot(p_T->Minv.v[c1Mapped], metricMapped);
 		}
 		
 	}else{
@@ -1941,7 +1948,7 @@ void interpolateNonOrthoLaplaceComponents(const I4 &pos, const BlockGPU<scalar_t
 			if(((pos.a[dim]==0 && !isUpper) || (pos.a[dim]==block.size.a[axis]-1 && isUpper)) && block.boundaries[bound].type==BoundaryType::CONNECTED_GRID){
 				const BlockGPU<scalar_t> *p_connectedBlock = domain.blocks + block.boundaries[bound].cb.connectedGridIndex;
 				posN = computeConnectedPosWithChannel(posN, dim, &block.boundaries[bound].cb, domain);
-				alphasN = getLaplaceCoefficientsSingleAxis<scalar_t, DIMS>(posN, axis, p_connectedBlock);
+				alphasN = getLaplaceCoefficientsSingleAxisNeighbor<scalar_t, DIMS>(pos, face, block, domain); // coefficients w.r.t. the axes of this block
 				posN.w = 0;
 				flatPosGlobalN = flattenIndex(posN, p_connectedBlock) + p_connectedBlock->globalOffset;
 				p_block = p_connectedBlock;
@@ -2021,7 +2028,7 @@ void scatterNonOrthoLaplaceComponents_GRAD(scalar_t *alphaInterp_grad, const I4 
 			if(((pos.a[dim]==0 && !isUpper) || (pos.a[dim]==block.size.a[axis]-1 && isUpper)) && block.boundaries[bound].type==BoundaryType::CONNECTED_GRID){
 				const BlockGPU<scalar_t> *p_connectedBlock = domain.blocks + block.boundaries[bound].cb.connectedGridIndex;
 				posN = computeConnectedPosWithChannel(posN, dim, &block.boundaries[bound].cb, domain);
-				alphasN = getLaplaceCoefficientsSingleAxis<scalar_t, DIMS>(posN, axis, p_connectedBlock);
+				alphasN = getLaplaceCoefficientsSingleAxisNeighbor<scalar_t, DIMS>(pos, face, block, domain); // coefficients w.r.t. the axes of this block
 				posN.w = 0;
 				flatPosGlobalN = flattenIndex(posN, p_connectedBlock) + p_connectedBlock->globalOffset;
 				p_block = p_connectedBlock;
@@ -2134,7 +2141,7 @@ __device__ scalar_t getPressureNeighborDiagonal(const I4 pos, const index_t dir1
 				{
 					//handle multi-block grids, load from correct cell of the connected grid
 					const BlockGPU<scalar_t> *p_connectedBlock = domain.blocks + p_block->boundaries[bound].cb.connectedGridIndex;
-					tempPos = computeConnectedPos<scalar_t>(tempPos, dim, &(p_block->boundaries[bound].cb), domain, 1);
+					tempPos = computeConnectedPos<scalar_t>(tempPos, dim, &(p_block->boundaries[bound].cb), domain);
 					p_block = p_connectedBlock;
 					break;
 				}
@@ -2541,7 +2548,7 @@ __device__ scalar_t getBlockDataNeighbor(const I4 &pos, const index_t dir, const
 			{
 				//handle multi-block grids, load from correct cell of the connected grid
 				const BlockGPU<scalar_t> *p_connectedBlock = domain.blocks + p_block->boundaries[dir].cb.connectedGridIndex;
-				tempPos = computeConnectedPos<scalar_t>(tempPos, dim, &(p_block->boundaries[dir].cb), domain, 1);
+				tempPos = computeConnectedPos<scalar_t>(tempPos, dim, &(p_block->boundaries[dir].cb), domain);
 				p_block = p_connectedBlock;
 				break;
 			}
@@ -2589,7 +2596,7 @@ __device__ void scatterBlockDataNeighbor(const scalar_t data, const I4 &pos, con
 			{
 				//handle multi-block grids, load from correct cell of the connected grid
 				const BlockGPU<scalar_t> *p_connectedBlock = domain.blocks + p_block->boundaries[dir].cb.connectedGridIndex;
-				tempPos = computeConnectedPos<scalar_t>(tempPos, dim, &(p_block->boundaries[dir].cb), domain, 1);
+				tempPos = computeConnectedPos<scalar_t>(tempPos, dim, &(p_block->boundaries[dir].cb), domain);
 				p_block = p_connectedBlock;
 				break;
 			}
@@ -2620,7 +2627,7 @@ __device__ scalar_t getBlockDataNeighborDiagonal(const I4 pos, const index_t dir
 
 	const bool dir1Empty = isEmptyBound(dir1, block.boundaries);
 	// if dir1 leads to a prescibed boundary check dir2 first. if both are prescribed dir2 will be used
-	const index_t dirs[2] = {dir1Empty ? dir2 : dir1, dir1Empty ? dir1 : dir2};
+	index_t dirs[2] = {dir1Empty ? dir2 : dir1, dir1Empty ? dir1 : dir2};
 	
 	const BlockGPU<scalar_t> *p_block = &block;
 	I4 tempPos = pos;
@@ -2640,7 +2647,8 @@ __device__ scalar_t getBlockDataNeighborDiagonal(const I4 pos, const index_t dir
 				{
 					//handle multi-block grids, load from correct cell of the connected grid
 					const BlockGPU<scalar_t> *p_connectedBlock = domain.blocks + p_block->boundaries[bound].cb.connectedGridIndex;
-					tempPos = computeConnectedPos<scalar_t>(tempPos, dim, &(p_block->boundaries[bound].cb), domain, 1);
+					tempPos = computeConnectedPos<scalar_t>(tempPos, dim, &(p_block->boundaries[bound].cb), domain);
+					if(i==0){ dirs[1] = computeConnectedDir(dirs[1], bound, &(p_block->boundaries[bound].cb), domain); } // follow the axes of the connected block
 					p_block = p_connectedBlock;
 					break;
 				}
@@ -2672,7 +2680,7 @@ __device__ void scatterBlockDataNeighborDiagonal(const scalar_t data, const I4 p
 
 	const bool dir1Empty = isEmptyBound(dir1, block.boundaries);
 	// if dir1 leads to a prescibed boundary check dir2 first. if both are prescribed dir2 will be used
-	const index_t dirs[2] = {dir1Empty ? dir2 : dir1, dir1Empty ? dir1 : dir2};
+	index_t dirs[2] = {dir1Empty ? dir2 : dir1, dir1Empty ? dir1 : dir2};
 	
 	const BlockGPU<scalar_t> *p_block = &block;
 	I4 tempPos = pos;
@@ -2693,7 +2701,8 @@ __device__ void scatterBlockDataNeighborDiagonal(const scalar_t data, const I4 p
 				{
 					//handle multi-block grids, load from correct cell of the connected grid
 					const BlockGPU<scalar_t> *p_connectedBlock = domain.blocks + p_block->boundaries[bound].cb.connectedGridIndex;
-					tempPos = computeConnectedPos<scalar_t>(tempPos, dim, &(p_block->boundaries[bound].cb), domain, 1);
+					tempPos = computeConnectedPos<scalar_t>(tempPos, dim, &(p_block->boundaries[bound].cb), domain);
+					if(i==0){ dirs[1] = computeConnectedDir(dirs[1], bound, &(p_block->boundaries[bound].cb), domain); } // follow the axes of the connected block
 					p_block = p_connectedBlock;
 					break;
 				}
@@ -2807,12 +2816,12 @@ CornerValue<scalar_t> getCornerValue(const I4 &pos, const index_t dir1, const in
 						cycleDir[d].p_block = domain.blocks + p_cb->connectedGridIndex;
 						
 						cycleDir[d].pos.a[axis] += faceSign;
-						cycleDir[d].pos = computeConnectedPos<scalar_t>(cycleDir[d].pos, axis, p_cb, domain, 1);
+						cycleDir[d].pos = computeConnectedPos<scalar_t>(cycleDir[d].pos, axis, p_cb, domain);
 						
 						// update directions, respecting any shuffling and inversion
 						const index_t dir1 = cycleDir[d].dir1;
-						cycleDir[d].dir1 = computeConnectedDir(cycleDir[d].dir2, axis, p_cb, domain);
-						cycleDir[d].dir2 = invertBound(computeConnectedDir(dir1, axis, p_cb, domain));
+						cycleDir[d].dir1 = computeConnectedDir(cycleDir[d].dir2, dir1, p_cb, domain);
+						cycleDir[d].dir2 = invertBound(computeConnectedDir(dir1, dir1, p_cb, domain));
 						
 						break;
 					}
@@ -2927,12 +2936,12 @@ void scatterCornerValue_GRAD(const CornerValue<scalar_t> cVal_grad, const I4 &po
 						cycleDir[d].p_block = domain.blocks + p_cb->connectedGridIndex;
 						
 						cycleDir[d].pos.a[axis] += faceSign;
-						cycleDir[d].pos = computeConnectedPos<scalar_t>(cycleDir[d].pos, axis, p_cb, domain, 1);
+						cycleDir[d].pos = computeConnectedPos<scalar_t>(cycleDir[d].pos, axis, p_cb, domain);
 						
 						// update directions, respecting any shuffling and inversion
 						const index_t dir1 = cycleDir[d].dir1;
-						cycleDir[d].dir1 = computeConnectedDir(cycleDir[d].dir2, axis, p_cb, domain);
-						cycleDir[d].dir2 = invertBound(computeConnectedDir(dir1, axis, p_cb, domain));
+						cycleDir[d].dir1 = computeConnectedDir(cycleDir[d].dir2, dir1, p_cb, domain);
+						cycleDir[d].dir2 = invertBound(computeConnectedDir(dir1, dir1, p_cb, domain));
 						
 						break;
 					}
@@ -5120,7 +5129,8 @@ __global__ void PISO_build_pressure_matrix_GRAD(DomainGPU<scalar_t> *p_domain, /
 
 template <typename scalar_t>
 __global__ void PISO_build_pressure_rhs(DomainGPU<scalar_t> *p_domain, const scalar_t timeStep,
-		const index_t *p_blockIdxByThreadBlock, const index_t *p_threadBlockOffsetInBlock, const index_t numThreadBlocks){
+		const index_t *p_blockIdxByThreadBlock, const index_t *p_threadBlockOffsetInBlock, const index_t numThreadBlocks,
+		const int8_t nonOrthoFlags){
 	
 	
 	KERNEL_PER_CELL_LOOP(p_domain, p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, numThreadBlocks,
@@ -5229,6 +5239,10 @@ __global__ void PISO_build_pressure_rhs(DomainGPU<scalar_t> *p_domain, const sca
 			
 			// TODO: add non-ortho boundary values from advection?
 
+			// - non-orthogonal components of the diffusion that are not in the matrix C, same as in kPISO_build_advection_RHS.
+			//   Without them the corrected velocity gets an inconsistent (non-converging) viscous term on non-orthogonal grids.
+			S -= getNonOrthoLaplaceRHSDimSwitch_v2<scalar_t>(compPos, s_block, s_domain, nonOrthoFlags, GridDataType::VELOCITY_RESULT, true, false, false);
+
 			S /= det;
 #endif
 			S += getBlockVelocitySource(compPos, &s_block);
@@ -5242,7 +5256,8 @@ __global__ void PISO_build_pressure_rhs(DomainGPU<scalar_t> *p_domain, const sca
 #ifdef WITH_GRAD
 template <typename scalar_t>
 __global__ void PISO_build_pressure_rhs_GRAD(DomainGPU<scalar_t> *p_domain, const scalar_t timeStep,
-		const index_t *p_blockIdxByThreadBlock, const index_t *p_threadBlockOffsetInBlock, const index_t numThreadBlocks){
+		const index_t *p_blockIdxByThreadBlock, const index_t *p_threadBlockOffsetInBlock, const index_t numThreadBlocks,
+		const int8_t nonOrthoFlags){
 	
 	
 	KERNEL_PER_CELL_LOOP(p_domain, p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, numThreadBlocks,
@@ -5299,6 +5314,10 @@ __global__ void PISO_build_pressure_rhs_GRAD(DomainGPU<scalar_t> *p_domain, cons
 #ifdef PRESSURE_RHS_WITH_BOUNDARY_SOURCES
 
 			S_grad /= det;
+			
+			// non-orthogonal diffusion components w.r.t. velocityResult and viscosity
+			scatterNonOrthoLaplaceRHSDimSwitch_v2_GRAD<scalar_t>(-S_grad, compPos, s_block, s_domain, nonOrthoFlags,
+				GridDataType::VELOCITY_RESULT_GRAD, true, false, false);
 			
 			//scalar_t viscosity_grad = 0;
 
@@ -5516,7 +5535,8 @@ void _SetupPressureCorrection(std::shared_ptr<Domain> domain, const torch::Tenso
 	BEGIN_SAMPLE;
 	PISO_build_pressure_rhs<scalar_t><<<blocks, threads>>>(
 			reinterpret_cast<DomainGPU<scalar_t>*>(domain->atlas.p_device), timeStepCPU.data_ptr<scalar_t>()[0],
-			p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, blockIdxByThreadBlock.size()
+			p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, blockIdxByThreadBlock.size(),
+			nonOrthoFlags
 		);
 	CUDA_CHECK_RETURN(cudaDeviceSynchronize());
 	END_SAMPLE("Build p-RHS");
@@ -5610,7 +5630,8 @@ void _SetupPressureRHS(std::shared_ptr<Domain> domain, const torch::Tensor &time
 	BEGIN_SAMPLE;
 	PISO_build_pressure_rhs<scalar_t><<<blocks, threads>>>(
 			reinterpret_cast<DomainGPU<scalar_t>*>(domain->atlas.p_device), timeStepCPU.data_ptr<scalar_t>()[0],
-			p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, blockIdxByThreadBlock.size()
+			p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, blockIdxByThreadBlock.size(),
+			nonOrthoFlags
 		);
 	CUDA_CHECK_RETURN(cudaDeviceSynchronize());
 	END_SAMPLE("Build p-RHS");
@@ -5735,7 +5756,8 @@ void _SetupPressureCorrection_GRAD(std::shared_ptr<Domain> domain, const torch::
 	BEGIN_SAMPLE;
 	PISO_build_pressure_rhs_GRAD<scalar_t><<<blocks, threads>>>(
 			reinterpret_cast<DomainGPU<scalar_t>*>(domain->atlas.p_device), timeStepCPU.data_ptr<scalar_t>()[0],
-			p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, blockIdxByThreadBlock.size()
+			p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, blockIdxByThreadBlock.size(),
+			nonOrthoFlags
 		);
 	CUDA_CHECK_RETURN(cudaDeviceSynchronize());
 	END_SAMPLE("Build p-RHS grad");
@@ -5836,7 +5858,8 @@ void _SetupPressureRHS_GRAD(std::shared_ptr<Domain> domain, const torch::Tensor 
 	BEGIN_SAMPLE;
 	PISO_build_pressure_rhs_GRAD<scalar_t><<<blocks, threads>>>(
 			reinterpret_cast<DomainGPU<scalar_t>*>(domain->atlas.p_device), timeStepCPU.data_ptr<scalar_t>()[0],
-			p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, blockIdxByThreadBlock.size()
+			p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, blockIdxByThreadBlock.size(),
+			nonOrthoFlags
 		);
 	CUDA_CHECK_RETURN(cudaDeviceSynchronize());
 	END_SAMPLE("Build p-RHS grad");

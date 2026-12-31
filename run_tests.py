@@ -65,6 +65,7 @@ if __name__=="__main__":
     #import tests.pisosim
     import tests.pisosteps
     import tests.domain
+    import tests.les
 
     tests_modules = [
         (tests.pisosteps.get_tests, tests.pisosteps.get_test_params, "pisosteps"),
@@ -72,6 +73,7 @@ if __name__=="__main__":
         (tests.gradcheck.get_tests, tests.gradcheck.get_test_params, "gradcheck"),
         (tests.optim.get_tests, tests.optim.get_test_params, "optim"),
         (tests.domain.get_tests, tests.domain.get_test_params, "domain"),
+        (tests.les.get_tests, tests.les.get_test_params, "les"),
     ]
     
     failed_tests = {}

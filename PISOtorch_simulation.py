@@ -398,14 +398,16 @@ class Simulation:
     def __init__(self, domain:PISOtorch.Domain=None, *, time_step:float=1.0, substeps:int=1, corrector_steps:int=2, density_viscosity:float=None,
            adaptive_CFL=0.8,
            prep_fn=None, advection_use_BiCG:bool=True, pressure_use_BiCG:bool=False, scipy_solve_advection:bool=False, scipy_solve_pressure:bool=False,
-           preconditionBiCG:bool=False, BiCG_precondition_fallback:bool=True, 
+           preconditionBiCG:bool=False, BiCG_precondition_fallback:bool=True, pressure_diagonal_scaling:bool=False,
            advection_tol:float=None, pressure_tol:float=None, convergence_tol:float=None, solver_double_fallback:bool=False,
            advect_non_ortho_steps:int=1, pressure_non_ortho_steps:int=1,
            advect_reuse_result:bool=False, # can destabilize turbulent simulations if True
            pressure_reuse_result:bool=False, # seems safe to use
+           pressure_reuse_last_step:bool=False, # start the pressure solve from the last pressure. For simulations that converge to a steady state, not for (LES/DNS) turbulence
            normalize_pressure_result:bool=True, pressure_return_best_result:bool=False,
            advect_passive_scalar:bool=True, pressure_time_step_normalized:bool=False, #advect_velocity:bool=True,
            velocity_corrector="FD", non_orthogonal:bool=True,
+           velocity_advection_scheme:PISOtorch.AdvectionScheme=PISOtorch.AdvectionScheme.CENTRAL, velocity_advection_non_conservative:bool=False,
            differentiable:bool=False, exclude_advection_solve_gradients:bool=False, exclude_pressure_solve_gradients:bool=False,
            log_dir:str=None, log_interval:int=0, log_images:bool=True, log_vtk:bool=False, norm_vel:bool=False, block_layout=None, output_mode3D:str="slice", log_fn=None,
            output_resampling_coords=None, output_resampling_shape=None, output_resampling_fill_max_steps=0,
@@ -441,6 +443,8 @@ class Simulation:
         self.pressure_return_best_result = pressure_return_best_result
         self.pressure_time_step_normalized = pressure_time_step_normalized
         self.pressure_reuse_result = pressure_reuse_result
+        self.pressure_reuse_last_step = pressure_reuse_last_step
+        self.pressure_diagonal_scaling = pressure_diagonal_scaling # solve the pressure system scaled by its diagonal, needs fewer iterations on stretched grids
         
         self.solver_double_fallback = solver_double_fallback
         self.linear_solve_max_iterations = 5000
@@ -449,6 +453,8 @@ class Simulation:
         
         self._velocity_corrector_versions = {"FD": 1, "FVM_CENTER": 5, "FVM_FACE": 6}
         self.velocity_corrector = velocity_corrector
+        self.velocity_advection_scheme = velocity_advection_scheme # discretization of the advective fluxes in the matrix of the momentum equation
+        self.velocity_advection_non_conservative = velocity_advection_non_conservative # advect with u*grad(u) instead of div(u*u)
         
         self.log_dir = log_dir
         self.log_interval = log_interval
@@ -867,7 +873,7 @@ class Simulation:
 
     def linear_solve_GPU(self, csrMat:PISOtorch.CSRmatrix, rhs:torch.Tensor, x:torch.Tensor=None, use_BiCG=False, tol=None, max_iter=5000,
                          matrix_rank_deficient=False, residual_reset_step=0, return_best_result=False, double_fallback:bool=False,
-                         BiCG_with_preconditioner=True, BiCG_precondition_fallback=False):
+                         BiCG_with_preconditioner=True, BiCG_precondition_fallback=False, diagonal_scaling=False):
         if self.__backend==PISOtorch:
             convergence_criterion = PISOtorch.ConvergenceCriterion.NORM2_NORMALIZED # RMSE of residual vector
             transpose = False # used for backprop
@@ -883,7 +889,7 @@ class Simulation:
                 PISOtorch_diff._linear_solve_wrapper(csrMat, rhs, x, maxit_torch, tol_torch, convergence_criterion,
                     use_BiCG, matrix_rank_deficient, residual_reset_step, transpose,
                     print_residual, return_best_result, double_fallback=double_fallback, debug_out=False,
-                    BiCG_with_preconditioner=BiCG_with_preconditioner, BiCG_precondition_fallback=BiCG_precondition_fallback)
+                    BiCG_with_preconditioner=BiCG_with_preconditioner, BiCG_precondition_fallback=BiCG_precondition_fallback, diagonal_scaling=diagonal_scaling)
                 
                 return x, True
         else:
@@ -891,16 +897,17 @@ class Simulation:
                 self.__LOG.warning("x is ignored when using PISOtorch_diff.")
             return self.__backend.linear_solve_GPU(csrMat, rhs, transpose=False, use_BiCG=use_BiCG, tol=tol, max_iter=max_iter,
                 return_best_result=return_best_result, double_fallback=double_fallback,
-                BiCG_with_preconditioner=BiCG_with_preconditioner, BiCG_precondition_fallback=BiCG_precondition_fallback), True
+                BiCG_with_preconditioner=BiCG_with_preconditioner, BiCG_precondition_fallback=BiCG_precondition_fallback, diagonal_scaling=diagonal_scaling), True
 
     def linear_solve(self, csrMat:PISOtorch.CSRmatrix, rhs:torch.Tensor, x:torch.Tensor=None, use_BiCG=False, tol=None, max_iter=None,
-                     matrix_rank_deficient=False, residual_reset_step=0, use_scipy=False, return_best_result=False): #, double_fallback:bool=False):
+                     matrix_rank_deficient=False, residual_reset_step=0, use_scipy=False, return_best_result=False, diagonal_scaling=False): #, double_fallback:bool=False):
         if use_scipy:
             return self.linear_solve_scipy(csrMat, rhs, x), True
         else:
             if max_iter==None: max_iter = self.linear_solve_max_iterations
             return self.linear_solve_GPU(csrMat, rhs, x, use_BiCG, tol, max_iter, matrix_rank_deficient, residual_reset_step, return_best_result,
-                double_fallback=self.solver_double_fallback, BiCG_with_preconditioner=self.preconditionBiCG, BiCG_precondition_fallback=self.BiCG_precondition_fallback)
+                double_fallback=self.solver_double_fallback, BiCG_with_preconditioner=self.preconditionBiCG, BiCG_precondition_fallback=self.BiCG_precondition_fallback,
+                diagonal_scaling=diagonal_scaling)
         
     
     # advect only the passive scalar
@@ -1091,7 +1098,9 @@ class Simulation:
                         
                         # if the scalar advection matrix can be reused for velocity advection
                         advection_matrix_for_velocity = not (domain.hasPassiveScalarViscosity() or domain.hasBlockViscosity() or
-                            domain.hasPassiveScalarBlockViscosity() or split_scalar_channels)
+                            domain.hasPassiveScalarBlockViscosity() or split_scalar_channels or
+                            any(bound.hasViscosity() for block in domain.getBlocks() for _, bound in block.getFixedBoundaries()) or
+                            self.velocity_advection_scheme!=PISOtorch.AdvectionScheme.CENTRAL or self.velocity_advection_non_conservative)
                         #if self.density_viscosity is not None:
                         #    viscosity = domain.viscosity
                         #    domain.setViscosity(self.density_viscosity)
@@ -1178,7 +1187,8 @@ class Simulation:
                     #    domain.setViscosity(viscosity)
                     
                     if not advection_matrix_for_velocity:
-                        self.__backend.SetupAdvectionMatrix(domain, time_step, non_ortho_flags)
+                        self.__backend.SetupAdvectionMatrix(domain, time_step, non_ortho_flags, advectionScheme=self.velocity_advection_scheme,
+                            nonConservative=self.velocity_advection_non_conservative)
                     
                     if not self.non_orthogonal: # orthogonal version with gradient/backprop support
                         self.__backend.SetupAdvectionVelocity(domain, time_step, 0, apply_pressure_gradient)
@@ -1234,7 +1244,8 @@ class Simulation:
                             self._run_prep_fn("POST_PRESSURE_SETUP", domain=domain, local_step=step, time_step=time_step, total_step=self.total_step, total_time=self.total_time)
                             
                             with torch.no_grad() if self.exclude_pressure_solve_gradients else nullcontext():
-                                pressureResult, solve_ok = self.linear_solve(domain.P, domain.pressureRHSdiv, x=None, #matrix_rank_deficient=False, residual_reset_step=100,
+                                pressureResult, solve_ok = self.linear_solve(domain.P, domain.pressureRHSdiv, x=domain.pressureResult.clone() if (self.pressure_reuse_last_step and not self.differentiable) else None, #matrix_rank_deficient=False, residual_reset_step=100,
+                                    diagonal_scaling=self.pressure_diagonal_scaling,
                                     use_BiCG=self.pressure_use_BiCG, use_scipy=self.scipy_solve_pressure, tol=self.pressure_tol, return_best_result=self.pressure_return_best_result)
                             
                             if not solve_ok:
@@ -1265,6 +1276,7 @@ class Simulation:
                                 with torch.no_grad() if self.exclude_pressure_solve_gradients else nullcontext():
                                     #_LOG.info("Start pressure solve #%d", cstep)
                                     x = None if (pstep==0 or not pressure_reuse_result) else domain.pressureResult
+                                    if self.pressure_reuse_last_step and not self.differentiable: x = domain.pressureResult.clone()
                                     if pressure_dp:
                                         self.__LOG.info("Pressure solve is double precision.")
                                         P = domain.P.toType(torch.float64)
@@ -1279,7 +1291,7 @@ class Simulation:
                                     else:
                                         pressureResult, solve_ok = self.linear_solve(domain.P, domain.pressureRHSdiv, x=x, matrix_rank_deficient=False, residual_reset_step=100,
                                             use_BiCG=self.pressure_use_BiCG, use_scipy=self.scipy_solve_pressure, tol=self.pressure_tol,
-                                            return_best_result=self.pressure_return_best_result)
+                                            return_best_result=self.pressure_return_best_result, diagonal_scaling=self.pressure_diagonal_scaling)
                                     del x
                                 #solve_ok = True #DEBUG
                                 

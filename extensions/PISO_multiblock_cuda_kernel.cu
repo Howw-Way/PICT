@@ -1802,8 +1802,15 @@ template <typename scalar_t>
 __device__
 scalar_t getViscosityBlock(const I4 &pos, const BlockGPU<scalar_t> *p_block, const DomainGPU<scalar_t> &domain, const bool forPassiveScalar, const index_t passiveScalarChannel){
 	if(forPassiveScalar){
-		// TODO: per-block passive scalar
-		return getViscosity<scalar_t>(domain, true, passiveScalarChannel);
+		if(p_block->scalarViscosity==nullptr){
+			return getViscosity<scalar_t>(domain, true, passiveScalarChannel);
+		} else if(p_block->isScalarViscosityStatic){
+			return p_block->scalarViscosity[passiveScalarChannel];
+		} else {
+			I4 tempPos = pos;
+			tempPos.w = passiveScalarChannel;
+			return p_block->scalarViscosity[flattenIndex(tempPos, p_block)];
+		}
 	}else {
 		if(p_block->viscosity==nullptr){
 			// Alternative: set p_block->viscosity to global domain viscosity on copy to gpu
@@ -1820,10 +1827,29 @@ scalar_t getViscosityBlock(const I4 &pos, const BlockGPU<scalar_t> *p_block, con
 		}
 	}
 }
+/** Returns the pointer to the value (or gradient) of the optional boundary viscosity, or nullptr if there is none.*/
 template <typename scalar_t>
 __device__
-scalar_t getViscosityFixedBoundary(const I4 &posBlock, const FixedBoundaryGPU<scalar_t> *p_fbound, const BlockGPU<scalar_t> *p_block, const DomainGPU<scalar_t> &domain, const bool forPassiveScalar, const index_t passiveScalarChannel){
-	// TODO: per-boundary viscosity
+scalar_t* getFixedBoundaryViscosityPtr(const I4 &posBlock, const index_t bound, const BlockGPU<scalar_t> *p_block, const bool forPassiveScalar, const bool forGrad){
+	if(forPassiveScalar || p_block->boundaries[bound].type!=BoundaryType::FIXED || p_block->boundaries[bound].fb.viscosity==nullptr) { return nullptr; }
+	const FixedBoundaryGPU<scalar_t> *p_fbound = &(p_block->boundaries[bound].fb);
+#ifdef WITH_GRAD
+	scalar_t *p_data = forGrad ? p_fbound->viscosity_grad : p_fbound->viscosity;
+#else
+	scalar_t *p_data = p_fbound->viscosity;
+#endif //WITH_GRAD
+	if(p_data==nullptr || p_fbound->isViscosityStatic) { return p_data; }
+	I4 boundPos = posBlock;
+	boundPos.a[axisFromBound(bound)] = 0;
+	boundPos.w = 0;
+	return p_data + flattenIndex(boundPos, p_fbound->stride);
+}
+/** Viscosity at a prescribed boundary face. posBlock: position of the adjacent cell. Falls back to the viscosity of the adjacent cell if the boundary has none.*/
+template <typename scalar_t>
+__device__
+scalar_t getViscosityFixedBoundary(const I4 &posBlock, const index_t bound, const BlockGPU<scalar_t> *p_block, const DomainGPU<scalar_t> &domain, const bool forPassiveScalar, const index_t passiveScalarChannel){
+	const scalar_t *p_viscosity = getFixedBoundaryViscosityPtr<scalar_t>(posBlock, bound, p_block, forPassiveScalar, false);
+	if(p_viscosity!=nullptr) { return *p_viscosity; }
 	return getViscosityBlock<scalar_t>(posBlock, p_block, domain, forPassiveScalar, passiveScalarChannel);
 }
 
@@ -1851,8 +1877,17 @@ template <typename scalar_t>
 __device__
 void scatterViscosityBlock_GRAD(const scalar_t viscosity_grad, const I4 &pos, const BlockGPU<scalar_t> *p_block, const DomainGPU<scalar_t> &domain, const bool forPassiveScalar, const index_t passiveScalarChannel){
 	if(forPassiveScalar){
-		// TODO: per-block passive scalar
-		scatterViscosity_GRAD(viscosity_grad, domain, true, passiveScalarChannel);
+		if(p_block->scalarViscosity==nullptr){
+			scatterViscosity_GRAD(viscosity_grad, domain, true, passiveScalarChannel);
+		} else if(p_block->scalarViscosity_grad!=nullptr){
+			index_t flatPos = passiveScalarChannel;
+			if(!p_block->isScalarViscosityStatic){
+				I4 tempPos = pos;
+				tempPos.w = passiveScalarChannel;
+				flatPos = flattenIndex(tempPos, p_block);
+			}
+			atomicAdd(p_block->scalarViscosity_grad + flatPos, viscosity_grad);
+		}
 	}else {
 		if(p_block->viscosity==nullptr){ // forward value was taken from global, so we scatter to global grad
 			// Alternative: set p_block->viscosity_grad to global domain viscosity on copy to gpu
@@ -1873,8 +1908,13 @@ void scatterViscosityBlock_GRAD(const scalar_t viscosity_grad, const I4 &pos, co
 }
 template <typename scalar_t>
 __device__
-void scatterViscosityBoundary_GRAD(const scalar_t viscosity_grad, const I4 &posBlock, const FixedBoundaryGPU<scalar_t> *p_fbound, const BlockGPU<scalar_t> *p_block, const DomainGPU<scalar_t> &domain, const bool forPassiveScalar, const index_t passiveScalarChannel){
-	// TODO: per-boundary viscosity
+void scatterViscosityBoundary_GRAD(const scalar_t viscosity_grad, const I4 &posBlock, const index_t bound, const BlockGPU<scalar_t> *p_block, const DomainGPU<scalar_t> &domain, const bool forPassiveScalar, const index_t passiveScalarChannel){
+	if(getFixedBoundaryViscosityPtr<scalar_t>(posBlock, bound, p_block, forPassiveScalar, false)!=nullptr){
+		// forward value was taken from the boundary
+		scalar_t *p_viscosity_grad = getFixedBoundaryViscosityPtr<scalar_t>(posBlock, bound, p_block, forPassiveScalar, true);
+		if(p_viscosity_grad!=nullptr){ atomicAdd(p_viscosity_grad, viscosity_grad); }
+		return;
+	}
 	scatterViscosityBlock_GRAD(viscosity_grad, posBlock, p_block, domain, forPassiveScalar, passiveScalarChannel);
 }
 
@@ -1911,7 +1951,8 @@ void inline addInterpolatedNonOrthoLaplaceComponent_GRAD(scalar_t value, scalar_
 template <typename scalar_t, index_t DIMS>
 __device__
 void interpolateNonOrthoLaplaceComponents(const I4 &pos, const BlockGPU<scalar_t> &block, const DomainGPU<scalar_t> &domain, scalar_t *alphaInterpOut,
-	const bool withViscosity, const bool withA, const bool useFaceTransform){
+	const bool withViscosity, const bool withA, const bool useFaceTransform,
+		const bool forPassiveScalar=false, const index_t passiveScalarChannel=0){
 	// useFaceTransform is experimental
 	// needed length for alphaInterpOut: 2*DIMS*(DIMS-1). 2D: 4, 3D: 12
 	// 2D: -x01, +x01, -y10, +y10. (note: 01=10)
@@ -1922,7 +1963,7 @@ void interpolateNonOrthoLaplaceComponents(const I4 &pos, const BlockGPU<scalar_t
 	const index_t flatPosGlobal = block.globalOffset + flattenIndex(pos, block);
 	
 	const scalar_t one = static_cast<scalar_t>(1.0);
-	const scalar_t raP = (withA ? one /domain.Adiag[flatPosGlobal] : one) * (withViscosity ? getViscosityBlock<scalar_t>(pos, &block, domain, false, 0) : one);
+	const scalar_t raP = (withA ? one /domain.Adiag[flatPosGlobal] : one) * (withViscosity ? getViscosityBlock<scalar_t>(pos, &block, domain, forPassiveScalar, passiveScalarChannel) : one);
 
 	// loop neighbours to get interpolated coefficients
 	for(index_t face=0; face<DIMS*2; ++face){
@@ -1958,7 +1999,7 @@ void interpolateNonOrthoLaplaceComponents(const I4 &pos, const BlockGPU<scalar_t
 				flatPosGlobalN = flattenIndex(posN, block) + block.globalOffset;
 				//rowValues[bound+1] = -1 / advectionMatrixDiagonal[tempFlatPos] * invLaplace;
 			}
-			const scalar_t raN = (withA ? one /domain.Adiag[flatPosGlobalN] : one) * (withViscosity ? getViscosityBlock<scalar_t>(posN, p_block, domain, false, 0) : one);
+			const scalar_t raN = (withA ? one /domain.Adiag[flatPosGlobalN] : one) * (withViscosity ? getViscosityBlock<scalar_t>(posN, p_block, domain, forPassiveScalar, passiveScalarChannel) : one);
 			if(useFaceTransform){
 				//overwrite alphasN with face transform
 				alphasN = getLaplaceCoefficientsSingleFace<scalar_t, DIMS>(pos, face, &block); // <- ISSUE here? no
@@ -1990,7 +2031,8 @@ void interpolateNonOrthoLaplaceComponents(const I4 &pos, const BlockGPU<scalar_t
 template <typename scalar_t, index_t DIMS>
 __device__
 void scatterNonOrthoLaplaceComponents_GRAD(scalar_t *alphaInterp_grad, const I4 &pos, const BlockGPU<scalar_t> &block, const DomainGPU<scalar_t> &domain,
-		const bool withViscosity, const bool withA, const bool useFaceTransform){
+		const bool withViscosity, const bool withA, const bool useFaceTransform,
+		const bool forPassiveScalar=false, const index_t passiveScalarChannel=0){
 	// useFaceTransform is experimental
 	// needed length for alphaInterpOut: 2*DIMS*(DIMS-1). 2D: 4, 3D: 12
 	// 2D: -x01, +x01, -y10, +y10. (note: 01=10)
@@ -2001,7 +2043,7 @@ void scatterNonOrthoLaplaceComponents_GRAD(scalar_t *alphaInterp_grad, const I4 
 	const index_t flatPosGlobal = block.globalOffset + flattenIndex(pos, block);
 	
 	const scalar_t one = static_cast<scalar_t>(1.0);
-	//const scalar_t raP = (withA ? one /domain.Adiag[flatPosGlobal] : one) * (withViscosity ? getViscosityBlock<scalar_t>(pos, &block, domain, false, 0) : one);
+	//const scalar_t raP = (withA ? one /domain.Adiag[flatPosGlobal] : one) * (withViscosity ? getViscosityBlock<scalar_t>(pos, &block, domain, forPassiveScalar, passiveScalarChannel) : one);
 	scalar_t raP_grad = 0;
 
 	// loop neighbours to get interpolated coefficients
@@ -2044,7 +2086,7 @@ void scatterNonOrthoLaplaceComponents_GRAD(scalar_t *alphaInterp_grad, const I4 
 				//alphasN = getLaplaceCoefficientsSingleFace<scalar_t, DIMS>(posN, face, &block);
 			}
 
-			//const scalar_t raN = (withA ? one /domain.Adiag[flatPosGlobalN] : one) * (withViscosity ? getViscosityBlock<scalar_t>(posN, p_block, domain, false, 0) : one);
+			//const scalar_t raN = (withA ? one /domain.Adiag[flatPosGlobalN] : one) * (withViscosity ? getViscosityBlock<scalar_t>(posN, p_block, domain, forPassiveScalar, passiveScalarChannel) : one);
 			scalar_t raN_grad = 0;
 
 			for(index_t i=1; i<DIMS; ++i){
@@ -2070,11 +2112,11 @@ void scatterNonOrthoLaplaceComponents_GRAD(scalar_t *alphaInterp_grad, const I4 
 				if(withA){
 					raN_gradTemp *= raN; 
 				}
-				scatterViscosityBlock_GRAD<scalar_t>(raN_gradTemp, posN, p_block, domain, false, 0);
+				scatterViscosityBlock_GRAD<scalar_t>(raN_gradTemp, posN, p_block, domain, forPassiveScalar, passiveScalarChannel);
 			}
 			if(withA){
 				if(withViscosity){
-					raN_grad *= getViscosityBlock<scalar_t>(posN, p_block, domain, false, 0);
+					raN_grad *= getViscosityBlock<scalar_t>(posN, p_block, domain, forPassiveScalar, passiveScalarChannel);
 				}
 				atomicAdd(domain.Adiag_grad + flatPosGlobalN, -raN_grad*raN*raN);
 			}
@@ -2088,11 +2130,11 @@ void scatterNonOrthoLaplaceComponents_GRAD(scalar_t *alphaInterp_grad, const I4 
 		if(withA){
 			raP_gradTemp *= raP; 
 		}
-		scatterViscosityBlock_GRAD<scalar_t>(raP_gradTemp, pos, &block, domain, false, 0);
+		scatterViscosityBlock_GRAD<scalar_t>(raP_gradTemp, pos, &block, domain, forPassiveScalar, passiveScalarChannel);
 	}
 	if(withA){
 		if(withViscosity){
-			raP_grad *= getViscosityBlock<scalar_t>(pos, &block, domain, false, 0);
+			raP_grad *= getViscosityBlock<scalar_t>(pos, &block, domain, forPassiveScalar, passiveScalarChannel);
 		}
 		atomicAdd(domain.Adiag_grad + flatPosGlobal, -raP_grad*raP*raP);
 	}
@@ -3106,7 +3148,7 @@ scalar_t getNonOrthoLaplaceRHS_v2(const I4 &pos, const BlockGPU<scalar_t> &block
 							distanceFactor = 1.0; // one-sided difference if one side is not available for central difference.
 						}
 						const scalar_t tDataGrad = distanceFactor * (getFixedBoundaryData(upperPos, face, &block, domain, type) - getFixedBoundaryData(lowerPos, face, &block, domain, type));
-						const scalar_t boundViscosity = withViscosity ? getViscosityBlock<scalar_t>(pos, &block, domain, forPassiveScalar, pos.w) : one;
+						const scalar_t boundViscosity = withViscosity ? getViscosityFixedBoundary<scalar_t>(pos, face, &block, domain, forPassiveScalar, pos.w) : one;
 						S -= faceSign * boundAlpha.a[tAxis] * tDataGrad * boundViscosity *
 							(block.boundaries[face].type==BoundaryType::DIRICHLET_VARYING ? (1 - block.boundaries[face].vdb.slip) : 1 ); // * domain.viscosity
 						break;
@@ -3278,10 +3320,10 @@ void scatterNonOrthoLaplaceRHS_v2_GRAD(const scalar_t S_grad, const I4 &pos, con
 				
 				if(withViscosity){
 					const scalar_t tDataGrad = (getFixedBoundaryData(upperPos, face, &block, domain, fwdType) - getFixedBoundaryData(lowerPos, face, &block, domain, fwdType));
-					scatterViscosityBoundary_GRAD<scalar_t>(tDataGrad_grad * tDataGrad, pos, &(block.boundaries[face].fb), &block, domain, forPassiveScalar, pos.w);
+					scatterViscosityBoundary_GRAD<scalar_t>(tDataGrad_grad * tDataGrad, pos, face, &block, domain, forPassiveScalar, pos.w);
 				}
 				
-				const scalar_t boundViscosity = withViscosity ? getViscosityBlock<scalar_t>(pos, &block, domain, forPassiveScalar, pos.w) : one;
+				const scalar_t boundViscosity = withViscosity ? getViscosityFixedBoundary<scalar_t>(pos, face, &block, domain, forPassiveScalar, pos.w) : one;
 				scatterFixedBoundaryData(tDataGrad_grad * boundViscosity, upperPos, face, &block, domain, type);
 				scatterFixedBoundaryData(-tDataGrad_grad * boundViscosity, lowerPos, face, &block, domain, type);
 			}
@@ -3597,11 +3639,60 @@ void LoadCSRrowNeighborSorted(const I4 &pos, const CSRmatrixGPU<scalar_t> &csr, 
 
 /* --- Advection/Diffusion --- */
 
+/** Diffusion coefficient of a face including the numerical diffusion of the advection scheme. */
+template <typename scalar_t>
+__device__
+scalar_t getAdvectionSchemeDiffusion(const scalar_t diffusionCoeff, const scalar_t flux, const AdvectionScheme scheme){
+	const scalar_t halfAbsFlux = abs(flux) * static_cast<scalar_t>(0.5);
+	switch(scheme){
+		case AdvectionScheme::HYBRID:
+			return max(diffusionCoeff, halfAbsFlux);
+		case AdvectionScheme::UPWIND:
+			return diffusionCoeff + halfAbsFlux;
+		default:
+			return diffusionCoeff;
+	}
+}
+
+/** For a prescribed gradient the transported passive scalar at the boundary is the value of the adjacent cell, so the advective flux belongs in the matrix. */
+template <typename scalar_t>
+__device__
+bool isAdvectiveFluxImplicitAtBoundary(const I4 &pos, const index_t bound, const BlockGPU<scalar_t> &block, const bool forPassiveScalar, const index_t passiveScalarChannel){
+	if(!forPassiveScalar || block.boundaries[bound].type!=BoundaryType::FIXED) { return false; }
+	I4 tempPos = pos;
+	tempPos.w = passiveScalarChannel;
+	return getFixedBoundaryType(tempPos, bound, &block, GridDataType::PASSIVE_SCALAR)==BoundaryConditionType::NEUMANN;
+}
+
+#ifdef WITH_GRAD
+
+/** Changes coeff_grad from the gradient w.r.t. the result of getAdvectionSchemeDiffusion to that w.r.t. diffusionCoeff. Returns the gradient w.r.t. flux. */
+template <typename scalar_t>
+__device__
+scalar_t scatterAdvectionSchemeDiffusion_GRAD(scalar_t &coeff_grad, const scalar_t diffusionCoeff, const scalar_t flux, const AdvectionScheme scheme){
+	const scalar_t half = static_cast<scalar_t>(0.5);
+	const scalar_t flux_grad = coeff_grad * (flux<0 ? -half : half);
+	switch(scheme){
+		case AdvectionScheme::HYBRID:
+			if(diffusionCoeff<abs(flux)*half){
+				coeff_grad = 0;
+				return flux_grad;
+			}
+			return 0;
+		case AdvectionScheme::UPWIND:
+			return flux_grad;
+		default:
+			return 0;
+	}
+}
+
+#endif //WITH_GRAD
 
 template <typename scalar_t>
 __global__ void PISO_build_matrix(DomainGPU<scalar_t> *p_domain, const scalar_t timeStep,
 		const index_t *p_blockIdxByThreadBlock, const index_t *p_threadBlockOffsetInBlock, const index_t numThreadBlocks,
-		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel){
+		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel,
+		const AdvectionScheme advectionScheme, const bool nonConservative){
 	
 	__shared__ DomainGPU<scalar_t> s_domain;
 	__shared__ BlockGPU<scalar_t> s_block; //info about current main block
@@ -3695,6 +3786,10 @@ __global__ void PISO_build_matrix(DomainGPU<scalar_t> *p_domain, const scalar_t 
 				const index_t isUpper = boundIsUpper(bound);
 				const index_t faceSign = faceSignFromBound(bound);
 				
+				if(nonConservative){ // subtract the discrete divergence, includes boundary fluxes
+					diag -= faceSign * fluxes[bound];
+				}
+				
 				const bool atBound = isAtBound(pos, bound, s_block);
 				if(!atBound || !isEmptyBound(bound, s_block.boundaries)){
 					
@@ -3729,7 +3824,9 @@ __global__ void PISO_build_matrix(DomainGPU<scalar_t> *p_domain, const scalar_t 
 						indices[bound+1] = flattenIndexGlobal(tempPos, p_block, s_domain); //flattenIndex(tempPos, p_block) + p_block->globalOffset;
 						
 						//const scalar_t viscosityCoeff = viscosityHalf*(alpha_p[dim] + alpha);
-						const scalar_t viscosityCoeff = (alpha_p[dim]*viscosity_p + alpha*viscosity_n) * static_cast<scalar_t>(0.5);
+						const scalar_t diffusionCoeff = (alpha_p[dim]*viscosity_p + alpha*viscosity_n) * static_cast<scalar_t>(0.5);
+						// upwinding is equivalent to additional diffusion of half the absolute flux
+						const scalar_t viscosityCoeff = getAdvectionSchemeDiffusion(diffusionCoeff, fluxes[bound], advectionScheme);
 						diag += viscosityCoeff;
 						rowValues[bound+1] -= viscosityCoeff;
 					}
@@ -3739,8 +3836,8 @@ __global__ void PISO_build_matrix(DomainGPU<scalar_t> *p_domain, const scalar_t 
 					const bool includeNonOrthoDiag = nonOrthoFlags & NON_ORTHO_CENTER_MATRIX;
 					if(s_domain.numDims>1 && (includeNonOrthoDiag || includeNonOrthoNeighbors)){
 						scalar_t alphaInterp[12]; // size for 3D. contains viscosity
-						if(s_domain.numDims==2) interpolateNonOrthoLaplaceComponents<scalar_t, 2>(pos, s_block, s_domain, alphaInterp, !forPassiveScalar, false, false); // currently always uses velocity viscosity
-						else if(s_domain.numDims==3) interpolateNonOrthoLaplaceComponents<scalar_t, 3>(pos, s_block, s_domain, alphaInterp, !forPassiveScalar, false, false); // TODO: extend to use correct scalar viscosity
+						if(s_domain.numDims==2) interpolateNonOrthoLaplaceComponents<scalar_t, 2>(pos, s_block, s_domain, alphaInterp, true, false, false, forPassiveScalar, passiveScalarChannel);
+						else if(s_domain.numDims==3) interpolateNonOrthoLaplaceComponents<scalar_t, 3>(pos, s_block, s_domain, alphaInterp, true, false, false, forPassiveScalar, passiveScalarChannel);
 						
 						I4 channelPos = pos;
 						GridDataType dataType = GridDataType::VELOCITY;
@@ -3751,8 +3848,7 @@ __global__ void PISO_build_matrix(DomainGPU<scalar_t> *p_domain, const scalar_t 
 					
 						for(index_t i=1; i<s_domain.numDims; ++i){ // loop other axes
 							const index_t tAxis = (dim + i)%s_domain.numDims;
-							// *viscosity_p is a workaround for global scalar viscosity
-							const scalar_t alpha = getInterpolatedNonOrthoLaplaceComponent(alphaInterp, bound, tAxis, s_domain.numDims) * (forPassiveScalar ? viscosity_p : static_cast<scalar_t>(1.0));
+							const scalar_t alpha = getInterpolatedNonOrthoLaplaceComponent(alphaInterp, bound, tAxis, s_domain.numDims);
 							
 							if(alpha!=0){ // grid is non-orthogonal here
 								for(index_t tIsUpper=0; tIsUpper<2; ++tIsUpper){ // loop corners
@@ -3828,7 +3924,13 @@ __global__ void PISO_build_matrix(DomainGPU<scalar_t> *p_domain, const scalar_t 
 						}
 					}
 					
-					diag += (1 - slip) * 2 * viscosity_p * alpha_p[dim];
+					const scalar_t viscosity_b = getViscosityFixedBoundary(pos, bound, &s_block, s_domain, forPassiveScalar, passiveScalarChannel);
+					diag += (1 - slip) * 2 * viscosity_b * alpha_p[dim];
+					
+					if(isAdvectiveFluxImplicitAtBoundary(pos, bound, s_block, forPassiveScalar, passiveScalarChannel)){
+						// prescribed gradient: the value at the boundary is that of the cell
+						diag += faceSign * fluxes[bound];
+					}
 					indices[bound+1] = -1; //invalid/unused
 				}
 			}
@@ -3869,7 +3971,8 @@ __global__ void PISO_build_matrix(DomainGPU<scalar_t> *p_domain, const scalar_t 
 template <typename scalar_t>
 __global__ void PISO_build_matrix_GRAD(DomainGPU<scalar_t> *p_domain, const scalar_t timeStep,
 		const index_t *p_blockIdxByThreadBlock, const index_t *p_threadBlockOffsetInBlock, const index_t numThreadBlocks,
-		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel){
+		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel,
+		const AdvectionScheme advectionScheme, const bool nonConservative){
 	
 	const scalar_t half = static_cast<scalar_t>(0.5);
 	
@@ -3894,6 +3997,12 @@ __global__ void PISO_build_matrix_GRAD(DomainGPU<scalar_t> *p_domain, const scal
 		
 		
 		scalar_t fluxesGrad[7] = {0};
+		scalar_t fluxes[6] = {0}; // forward values are only needed for non-linear advection schemes
+		scalar_t viscosity_p = 0;
+		if(advectionScheme!=AdvectionScheme::CENTRAL){
+			computeFluxesNDLoop<scalar_t>(pos, fluxes, s_block, s_domain, nullptr);
+			viscosity_p = getViscosityBlock(pos, &s_block, s_domain, forPassiveScalar, passiveScalarChannel);
+		}
 		
 		scalar_t viscosity_grad = 0;
 		scalar_t alpha_p[3] = {1,1,1};
@@ -3908,6 +4017,10 @@ __global__ void PISO_build_matrix_GRAD(DomainGPU<scalar_t> *p_domain, const scal
 			const index_t dim = axisFromBound(bound);
 			const index_t isUpper = boundIsUpper(bound);
 			const index_t faceSign = faceSignFromBound(bound);
+			
+			if(nonConservative){
+				fluxesGrad[bound] -= faceSign * diagGrad;
+			}
 			
 			const bool atBound = isAtBound(pos, bound, s_block);
 			if(!atBound || !isEmptyBound(bound, s_block.boundaries)){
@@ -3933,9 +4046,16 @@ __global__ void PISO_build_matrix_GRAD(DomainGPU<scalar_t> *p_domain, const scal
 					// need correct component/channel for laplace coefficient
 					alpha = getLaplaceCoefficientOrthogonalDimSwitch(tempPos, p_block, s_domain.numDims);
 					
-					fluxesGrad[bound] = faceSign * half * (diagGrad + csrValuesGrad[bound+1]);
+					fluxesGrad[bound] += faceSign * half * (diagGrad + csrValuesGrad[bound+1]);
 					
-					const scalar_t viscosityCoeff_grad = diagGrad - csrValuesGrad[bound+1];
+					scalar_t viscosityCoeff_grad = diagGrad - csrValuesGrad[bound+1];
+					if(advectionScheme!=AdvectionScheme::CENTRAL){
+						tempPos.w = 0;
+						const scalar_t viscosity_n = getViscosityBlock(tempPos, p_block, s_domain, forPassiveScalar, passiveScalarChannel);
+						const scalar_t diffusionCoeff = (alpha_p[dim]*viscosity_p + alpha*viscosity_n) * half;
+						// splits the gradient into those w.r.t. the diffusion coefficient and the flux
+						fluxesGrad[bound] += scatterAdvectionSchemeDiffusion_GRAD(viscosityCoeff_grad, diffusionCoeff, fluxes[bound], advectionScheme);
+					}
 					//viscosity_grad += half * (alpha_p[dim] + alpha) * viscosityCoeff_grad;
 					viscosity_grad += half * alpha_p[dim] * viscosityCoeff_grad;
 					const scalar_t viscosity_n_grad = half * alpha * viscosityCoeff_grad;
@@ -4016,18 +4136,11 @@ __global__ void PISO_build_matrix_GRAD(DomainGPU<scalar_t> *p_domain, const scal
 									alphaVisc_grad += faceSign * tFaceSign * interpolationNorm * viscosityCoeff_grad;
 								}
 							}
-							if(forPassiveScalar){
-								viscosity_grad += alphaVisc_grad * alpha;
-							} else {
-								//viscosity_grad += alphaVisc_grad * alpha;
-								addInterpolatedNonOrthoLaplaceComponent_GRAD(alphaVisc_grad, alphaInterp_grad, bound, tAxis, s_domain.numDims);
-							}
+							addInterpolatedNonOrthoLaplaceComponent_GRAD(alphaVisc_grad, alphaInterp_grad, bound, tAxis, s_domain.numDims);
 						}
 					}
-					if(!forPassiveScalar){
-						if(s_domain.numDims==2) scatterNonOrthoLaplaceComponents_GRAD<scalar_t, 2>(alphaInterp_grad, pos, s_block, s_domain, true, false, false);
-						else if(s_domain.numDims==3) scatterNonOrthoLaplaceComponents_GRAD<scalar_t, 3>(alphaInterp_grad, pos, s_block, s_domain, true, false, false);
-					}
+					if(s_domain.numDims==2) scatterNonOrthoLaplaceComponents_GRAD<scalar_t, 2>(alphaInterp_grad, pos, s_block, s_domain, true, false, false, forPassiveScalar, passiveScalarChannel);
+					else if(s_domain.numDims==3) scatterNonOrthoLaplaceComponents_GRAD<scalar_t, 3>(alphaInterp_grad, pos, s_block, s_domain, true, false, false, forPassiveScalar, passiveScalarChannel);
 				}
 				
 			} else { // face is prescribed boundary
@@ -4059,7 +4172,11 @@ __global__ void PISO_build_matrix_GRAD(DomainGPU<scalar_t> *p_domain, const scal
 					}
 				}
 				//diag += (1 + 1 - slip*2) * viscosity * alpha_p[dim];
-				viscosity_grad += (1 - slip)*2  * alpha_p[dim] * diagGrad;
+				scatterViscosityBoundary_GRAD<scalar_t>((1 - slip)*2  * alpha_p[dim] * diagGrad, pos, bound, &s_block, s_domain, forPassiveScalar, passiveScalarChannel);
+				
+				if(isAdvectiveFluxImplicitAtBoundary(pos, bound, s_block, forPassiveScalar, passiveScalarChannel)){
+					fluxesGrad[bound] += faceSign * diagGrad;
+				}
 				
 			}
 			
@@ -4121,11 +4238,11 @@ __global__ void kPISO_build_scalar_advection_RHS(DomainGPU<scalar_t> *p_domain, 
 						//const scalar_t flux = s_block.boundaries[bound].vdb.velocity[flattenIndex(boundPos, s_block.boundaries[bound].vdb.stride)] * faceNormal;
 						const scalar_t flux = getContravariantComponentBoundaryFixedDimSwitch(boundPos, p_fb, s_domain) * faceNormal;
 						
-						// from advection
-						tempRHS -= scalar * flux;
-						// from viscosity
-						const scalar_t viscosity = getViscosityFixedBoundary(tempPos, p_fb, &s_block, s_domain, true, channel);
+						const scalar_t viscosity = getViscosityFixedBoundary(tempPos, bound, &s_block, s_domain, true, channel);
 						if(scalarBoundaryType==BoundaryConditionType::DIRICHLET){
+							// from advection. Part of the matrix for NEUMANN
+							tempRHS -= scalar * flux;
+							// from viscosity
 							tempRHS += scalar * viscosity * 2 * alpha;
 						}else{ // NEUMANN
 							tempRHS += scalar * viscosity;
@@ -4171,8 +4288,7 @@ __global__ void kPISO_build_scalar_advection_RHS(DomainGPU<scalar_t> *p_domain, 
 			// getNonOrthoLaplaceRHS assumes the laplace term to be positive/added on the LHS and returns negated coefficients for the RHS.
 			// The diffusion term is negative on the LHS, so consequently the RHS has to be subtracted.
 			//tempRHS -= getNonOrthoLaplaceRHSDimSwitch<scalar_t>(pos, s_block, s_domain, nonOrthoFlags, GridDataType::PASSIVE_SCALAR_RESULT, false) * s_domain.viscosity;
-			const scalar_t viscosity = getViscosityBlock(tempPos, &s_block, s_domain, true, channel);
-			tempRHS -= getNonOrthoLaplaceRHSDimSwitch_v2<scalar_t>(tempPos, s_block, s_domain, nonOrthoFlags, GridDataType::PASSIVE_SCALAR_RESULT, false, false, false) * viscosity;
+			tempRHS -= getNonOrthoLaplaceRHSDimSwitch_v2<scalar_t>(tempPos, s_block, s_domain, nonOrthoFlags, GridDataType::PASSIVE_SCALAR_RESULT, true, false, false); // includes viscosity
 			
 			tempRHS /= det; // in the used formulation, the advection and diffusion parts have to be divided by the determinant. Other source terms are unaffected, so add them below.
 			
@@ -4198,7 +4314,7 @@ __global__ void kPISO_build_scalar_advection_RHS_GRAD(DomainGPU<scalar_t> *p_dom
 			I4 tempPos = pos;
 			tempPos.w = channel;
 			
-			const scalar_t viscosity = getViscosity(s_domain, s_domain.scalarViscosity!=nullptr, channel);
+			const scalar_t viscosity = getViscosityBlock(tempPos, &s_block, s_domain, true, channel);
 			
 			const index_t flatPosGlobal = flattenIndexGlobal(tempPos, s_block, s_domain);
 		
@@ -4206,15 +4322,11 @@ __global__ void kPISO_build_scalar_advection_RHS_GRAD(DomainGPU<scalar_t> *p_dom
 			
 			RHSgrad /= det;
 			
-			// non-ortho laplace gradients w.r.t. scalarResult
-			scatterNonOrthoLaplaceRHSDimSwitch_v2_GRAD<scalar_t>(-RHSgrad * viscosity, tempPos, s_block, s_domain, nonOrthoFlags,
-				GridDataType::PASSIVE_SCALAR_RESULT_GRAD, false, false, false);
+			// non-ortho laplace gradients w.r.t. scalarResult and viscosity
+			scatterNonOrthoLaplaceRHSDimSwitch_v2_GRAD<scalar_t>(-RHSgrad, tempPos, s_block, s_domain, nonOrthoFlags,
+				GridDataType::PASSIVE_SCALAR_RESULT_GRAD, true, false, false);
 			
-			// non-ortho laplace gradients w.r.t. viscosity
-			
-			scalar_t viscosity_grad = -RHSgrad * getNonOrthoLaplaceRHSDimSwitch_v2<scalar_t>(tempPos, s_block, s_domain,
-				nonOrthoFlags, GridDataType::PASSIVE_SCALAR_RESULT, false, false, false);
-			
+			scalar_t viscosity_grad = 0;
 			
 			// gradients from/for boundaries
 			for(index_t bound=0; bound<(s_domain.numDims*2); ++bound){ 
@@ -4240,14 +4352,12 @@ __global__ void kPISO_build_scalar_advection_RHS_GRAD(DomainGPU<scalar_t> *p_dom
 					// gradients
 					
 					scalar_t flux_grad = 0;
-					// from advection
-					flux_grad -= scalar * RHSgrad;
-					
 					scalar_t scalar_grad = 0;
-					// from advection
-					scalar_grad -= flux * RHSgrad;
-					// from viscosity
 					if(scalarBoundaryType==BoundaryConditionType::DIRICHLET){
+						// from advection
+						flux_grad -= scalar * RHSgrad;
+						scalar_grad -= flux * RHSgrad;
+						// from viscosity
 						scalar_grad += viscosity * 2 * alpha * RHSgrad;
 						viscosity_grad += scalar * 2 * alpha * RHSgrad;
 					} else {
@@ -4264,7 +4374,7 @@ __global__ void kPISO_build_scalar_advection_RHS_GRAD(DomainGPU<scalar_t> *p_dom
 				}
 			}
 			
-			scatterViscosity_GRAD(viscosity_grad, s_domain, s_domain.scalarViscosity_grad!=nullptr, channel);
+			scatterViscosityBlock_GRAD<scalar_t>(viscosity_grad, tempPos, &s_block, s_domain, true, channel);
 			
 			
 			RHSgrad *= det;
@@ -4324,7 +4434,7 @@ __global__ void kPISO_build_advection_RHS(DomainGPU<scalar_t> *p_domain, const s
 						// from advection
 						tempRHS -= vel * flux;
 						// from viscosity
-						const scalar_t boundViscosity = getViscosityFixedBoundary(pos, p_fb, &s_block, s_domain, false, 0);
+						const scalar_t boundViscosity = getViscosityFixedBoundary(pos, bound, &s_block, s_domain, false, 0);
 						// TODO: simple slip from boundary type
 						const scalar_t slip = s_block.boundaries[bound].fb.velocity.boundaryType==BoundaryConditionType::DIRICHLET ? 0 : 1;
 						tempRHS += vel * (1-slip) * boundViscosity * 2 * alpha; //* isTangentialDir
@@ -4449,7 +4559,7 @@ __global__ void kPISO_build_advection_RHS_GRAD(DomainGPU<scalar_t> *p_domain, co
 					// from advection
 					vel_grad -= flux * RHSgrad;
 					// from viscosity
-					const scalar_t boundViscosity = getViscosityFixedBoundary<scalar_t>(pos, p_fb, &s_block, s_domain, false, 0);
+					const scalar_t boundViscosity = getViscosityFixedBoundary<scalar_t>(pos, bound, &s_block, s_domain, false, 0);
 					vel_grad += (1-slip) * boundViscosity * 2 * alpha * RHSgrad;
 					
 					const scalar_t boundViscosity_grad = vel * (1-slip) * 2 * alpha * RHSgrad;
@@ -4460,7 +4570,7 @@ __global__ void kPISO_build_advection_RHS_GRAD(DomainGPU<scalar_t> *p_domain, co
 					tempPos.w = dim;
 					scatterFixedBoundaryData<scalar_t>(vel_grad, tempPos, bound, &s_block, s_domain, GridDataType::VELOCITY_GRAD);
 					//scatter viscosity grad
-					scatterViscosityBoundary_GRAD<scalar_t>(boundViscosity_grad, pos, p_fb, &s_block, s_domain, false, 0);
+					scatterViscosityBoundary_GRAD<scalar_t>(boundViscosity_grad, pos, bound, &s_block, s_domain, false, 0);
 					
 				}
 			}
@@ -4481,7 +4591,8 @@ __global__ void kPISO_build_advection_RHS_GRAD(DomainGPU<scalar_t> *p_domain, co
 
 template <typename scalar_t>
 void _SetupAdvectionMatrixEulerImplicit(std::shared_ptr<Domain> domain, const torch::Tensor &timeStepCPU,
-		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel){
+		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel,
+		const AdvectionScheme advectionScheme, const bool nonConservative){
 	// setup domain
 	int32_t threads;
 	dim3 blocks;
@@ -4500,7 +4611,7 @@ void _SetupAdvectionMatrixEulerImplicit(std::shared_ptr<Domain> domain, const to
  	PISO_build_matrix<scalar_t><<<blocks, threads>>>(
 		reinterpret_cast<DomainGPU<scalar_t>*>(domain->atlas.p_device), timeStepCPU.data_ptr<scalar_t>()[0],
 			p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, blockIdxByThreadBlock.size(),
-			nonOrthoFlags, forPassiveScalar, passiveScalarChannel
+			nonOrthoFlags, forPassiveScalar, passiveScalarChannel, advectionScheme, nonConservative
 	);
 	CUDA_CHECK_RETURN(cudaDeviceSynchronize()); 
 	END_SAMPLE("Build A-Matrix");
@@ -4508,7 +4619,8 @@ void _SetupAdvectionMatrixEulerImplicit(std::shared_ptr<Domain> domain, const to
 }
 
 void SetupAdvectionMatrixEulerImplicit(std::shared_ptr<Domain> domain, const torch::Tensor &timeStep,
-		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel){
+		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel,
+		const AdvectionScheme advectionScheme, const bool nonConservative){
 	
 	if(forPassiveScalar){
 		TORCH_CHECK(domain->hasPassiveScalar(), "domain does not have passive scalar.");
@@ -4525,7 +4637,7 @@ void SetupAdvectionMatrixEulerImplicit(std::shared_ptr<Domain> domain, const tor
 	
 	AT_DISPATCH_FLOATING_TYPES(domain->getDtype(), "SetupAdvectionMatrixEulerImplicit", ([&] {
 		_SetupAdvectionMatrixEulerImplicit<scalar_t>(
-			domain, timeStep, nonOrthoFlags, forPassiveScalar, passiveScalarChannel
+			domain, timeStep, nonOrthoFlags, forPassiveScalar, passiveScalarChannel, advectionScheme, nonConservative
 		);
 	}));
 }
@@ -4535,7 +4647,8 @@ void SetupAdvectionMatrixEulerImplicit(std::shared_ptr<Domain> domain, const tor
 
 template <typename scalar_t>
 void _SetupAdvectionMatrixEulerImplicit_GRAD(std::shared_ptr<Domain> domain, const torch::Tensor &timeStepCPU,
-		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel){
+		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel,
+		const AdvectionScheme advectionScheme, const bool nonConservative){
 	// setup domain
 	int32_t threads;
 	dim3 blocks;
@@ -4554,7 +4667,7 @@ void _SetupAdvectionMatrixEulerImplicit_GRAD(std::shared_ptr<Domain> domain, con
  	PISO_build_matrix_GRAD<scalar_t><<<blocks, threads>>>(
 		reinterpret_cast<DomainGPU<scalar_t>*>(domain->atlas.p_device), timeStepCPU.data_ptr<scalar_t>()[0],
 		p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, blockIdxByThreadBlock.size(),
-		nonOrthoFlags, forPassiveScalar, passiveScalarChannel
+		nonOrthoFlags, forPassiveScalar, passiveScalarChannel, advectionScheme, nonConservative
 	);
 	CUDA_CHECK_RETURN(cudaDeviceSynchronize()); 
 	END_SAMPLE("Build A-Matrix");
@@ -4562,7 +4675,8 @@ void _SetupAdvectionMatrixEulerImplicit_GRAD(std::shared_ptr<Domain> domain, con
 }
 
 void SetupAdvectionMatrixEulerImplicit_GRAD(std::shared_ptr<Domain> domain, const torch::Tensor &timeStep,
-		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel){
+		const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel,
+		const AdvectionScheme advectionScheme, const bool nonConservative){
 	
 	if(forPassiveScalar){
 		TORCH_CHECK(domain->hasPassiveScalar(), "domain does not have passive scalar.");
@@ -4579,7 +4693,7 @@ void SetupAdvectionMatrixEulerImplicit_GRAD(std::shared_ptr<Domain> domain, cons
 	
 	AT_DISPATCH_FLOATING_TYPES(domain->getDtype(), "SetupAdvectionMatrixEulerImplicit", ([&] {
 		_SetupAdvectionMatrixEulerImplicit_GRAD<scalar_t>(
-			domain, timeStep, nonOrthoFlags, forPassiveScalar, passiveScalarChannel
+			domain, timeStep, nonOrthoFlags, forPassiveScalar, passiveScalarChannel, advectionScheme, nonConservative
 		);
 	}));
 }
@@ -4744,7 +4858,8 @@ void _SetupAdvectionEulerImplicitCombined(std::shared_ptr<Domain> domain, const 
  	PISO_build_matrix<scalar_t><<<blocks, threads>>>(
 		reinterpret_cast<DomainGPU<scalar_t>*>(domain->atlas.p_device), timeStepCPU.data_ptr<scalar_t>()[0],
 		p_blockIdxByThreadBlock, p_threadBlockOffsetInBlock, blockIdxByThreadBlock.size(),
-		nonOrthoFlags, false, 0
+		nonOrthoFlags, false, 0,
+		AdvectionScheme::CENTRAL, false
 	);
 	CUDA_CHECK_RETURN(cudaDeviceSynchronize()); 
 	END_SAMPLE("Build A-Matrix");
@@ -5186,7 +5301,7 @@ __global__ void PISO_build_pressure_rhs(DomainGPU<scalar_t> *p_domain, const sca
 						// from advection
 						S -= vel * flux;
 						// from viscosity
-						const scalar_t boundViscosity = getViscosityFixedBoundary(pos, p_fb, &s_block, s_domain, false, 0);
+						const scalar_t boundViscosity = getViscosityFixedBoundary(pos, bound, &s_block, s_domain, false, 0);
 						// TODO: simple slip from boundary type
 						const scalar_t slip = s_block.boundaries[bound].fb.velocity.boundaryType==BoundaryConditionType::DIRICHLET ? 0 : 1;
 						S += vel * (1-slip) * boundViscosity * 2 * alpha; //* isTangentialDir
@@ -5337,7 +5452,7 @@ __global__ void PISO_build_pressure_rhs_GRAD(DomainGPU<scalar_t> *p_domain, cons
 					// from advection
 					vel_grad -= flux * S_grad;
 					// from viscosity
-					const scalar_t boundViscosity = getViscosityFixedBoundary(pos, p_fb, &s_block, s_domain, false, 0);
+					const scalar_t boundViscosity = getViscosityFixedBoundary(pos, bound, &s_block, s_domain, false, 0);
 					vel_grad += (1-slip) * boundViscosity * 2 * alpha * S_grad;
 					
 					const scalar_t boundViscosity_grad = vel * (1-slip) * 2 * alpha * S_grad;
@@ -5348,7 +5463,7 @@ __global__ void PISO_build_pressure_rhs_GRAD(DomainGPU<scalar_t> *p_domain, cons
 					tempPos.w = dim;
 					scatterFixedBoundaryData<scalar_t>(vel_grad, tempPos, bound, &s_block, s_domain, GridDataType::VELOCITY_GRAD);
 					//scatter viscosity grad
-					scatterViscosityBoundary_GRAD<scalar_t>(boundViscosity_grad, pos, p_fb, &s_block, s_domain, false, 0);
+					scatterViscosityBoundary_GRAD<scalar_t>(boundViscosity_grad, pos, bound, &s_block, s_domain, false, 0);
 					
 				}
 			}

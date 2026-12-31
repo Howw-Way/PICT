@@ -107,6 +107,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 		.def("makeVelocityVarying", &FixedBoundary::makeVelocityVarying,
 			"Broadcast an existing static velocity to varying shape and sets it on the boundary. The size argument can be used if no size has been set, otherwise it is ignored.",
 			py::arg("size")=nullopt)
+		.def_readonly("viscosity", &FixedBoundary::m_viscosity)
+		.def("setViscosity", &FixedBoundary::setViscosity,
+			"Set a viscosity at the boundary faces for the velocity diffusion, static (NC) or varying (NCDHW). The viscosity of the adjacent cells is used if unset.")
+		.def("hasViscosity", &FixedBoundary::hasViscosity)
+		.def("isViscosityStatic", &FixedBoundary::isViscosityStatic)
+		.def("clearViscosity", &FixedBoundary::clearViscosity)
 		.def("GetFluxes", &FixedBoundary::GetFluxes,
 			"Returns a tensor with the boundary-normal fluxes.")
 		.def_readonly("passiveScalar", &FixedBoundary::m_passiveScalar)
@@ -136,6 +142,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 		.def_readonly("passiveScalarGrad", &FixedBoundary::m_passiveScalar_grad)
 		.def("setPassiveScalarGrad", &FixedBoundary::setPassiveScalarGrad)
 		.def("CreatePassiveScalarGrad", &FixedBoundary::CreatePassiveScalarGrad)
+		.def_readonly("viscosityGrad", &FixedBoundary::m_viscosity_grad)
+		.def("setViscosityGrad", &FixedBoundary::setViscosityGrad)
+		.def("hasViscosityGrad", &FixedBoundary::hasViscosityGrad)
+		.def("CreateViscosityGrad", &FixedBoundary::CreateViscosityGrad)
+		.def("clearViscosityGrad", &FixedBoundary::clearViscosityGrad)
 #endif //WITH_GRAD
 		.def("getSpatialDims", &FixedBoundary::getSpatialDims)
 		.def("hasSize", &FixedBoundary::hasSize)
@@ -233,7 +244,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 		.def("hasPassiveScalar", &Block::hasPassiveScalar)
 		.def("getPassiveScalarChannels", &Block::getPassiveScalarChannels)
 		.def_readonly("passiveScalarViscosity", &Block::m_passiveScalarViscosity)
+		.def("setPassiveScalarViscosity", &Block::setPassiveScalarViscosity,
+			"Set the viscosity (diffusivity) of the passive scalars in this block, static (NC) or per-cell (NCDHW) with one channel per passive scalar channel.")
 		.def("hasPassiveScalarViscosity", &Block::hasPassiveScalarViscosity)
+		.def("isPassiveScalarViscosityStatic", &Block::isPassiveScalarViscosityStatic)
+		.def("clearPassiveScalarViscosity", &Block::clearPassiveScalarViscosity)
 		// Coordinates and Transformations
 		.def("setVertexCoordinates", &Block::setVertexCoordinates,
 			"Set the cell vertex coordinates, automatically calculates cell and face transformations and updates existing StaticDirichletBoundaries.",
@@ -268,6 +283,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 		.def("CreateViscosityGrad", &Block::CreateViscosityGrad)
 		.def("hasViscosityGrad", &Block::hasViscosityGrad)
 		.def("clearViscosityGrad", &Block::clearViscosityGrad)
+		.def_readonly("passiveScalarViscosityGrad", &Block::m_passiveScalarViscosity_grad)
+		.def("setPassiveScalarViscosityGrad", &Block::setPassiveScalarViscosityGrad)
+		.def("CreatePassiveScalarViscosityGrad", &Block::CreatePassiveScalarViscosityGrad)
+		.def("hasPassiveScalarViscosityGrad", &Block::hasPassiveScalarViscosityGrad)
+		.def("clearPassiveScalarViscosityGrad", &Block::clearPassiveScalarViscosityGrad)
 		.def_readonly("pressureGrad", &Block::pressure_grad)
 		.def("setPressureGrad", &Block::setPressureGrad)
 		.def("CreatePressureGrad", &Block::CreatePressureGrad)
@@ -500,9 +520,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 		//.value("ALL_MATRIX", NonOrthoMode::ALL_MATRIX)
 		.export_values();
 		*/
+	py::enum_<AdvectionScheme>(m, "AdvectionScheme")
+		.value("CENTRAL", AdvectionScheme::CENTRAL)
+		.value("HYBRID", AdvectionScheme::HYBRID)
+		.value("UPWIND", AdvectionScheme::UPWIND);
 	m.def("SetupAdvectionMatrix", &SetupAdvectionMatrixEulerImplicit,
-		"Setup the matrix of the advection/diffusion system. Used for both velocity and passive scalars.",
-		py::arg("domain"), py::arg("timeStep"), py::arg("nonOrthoFlags"), py::arg("forPassiveScalar")=false, py::arg("passiveScalarChannel")=0);
+		"Setup the matrix of the advection/diffusion system. Used for both velocity and passive scalars."
+		"advectionScheme: discretization of the advective face fluxes."
+		"nonConservative: subtract the discrete divergence, i.e. use u*grad(x) instead of div(u*x), to not create spurious sources from divergence errors.",
+		py::arg("domain"), py::arg("timeStep"), py::arg("nonOrthoFlags"), py::arg("forPassiveScalar")=false, py::arg("passiveScalarChannel")=0,
+		py::arg("advectionScheme")=AdvectionScheme::CENTRAL, py::arg("nonConservative")=false);
 	m.def("SetupAdvectionScalar", &SetupAdvectionScalarEulerImplicitRHS,
 		"Setup the RHS for passive scalar advection/diffusion.",
 		py::arg("domain"), py::arg("timeStep"), py::arg("nonOrthoFlags"));
@@ -567,7 +594,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #ifdef WITH_GRAD
 	m.def("SetupAdvectionMatrixGrad", &SetupAdvectionMatrixEulerImplicit_GRAD,
 		"PISO setup A matrix gradient (CUDA)",
-		py::arg("domain"), py::arg("timeStep"), py::arg("nonOrthoFlags"), py::arg("forPassiveScalar")=false, py::arg("passiveScalarChannel")=0);
+		py::arg("domain"), py::arg("timeStep"), py::arg("nonOrthoFlags"), py::arg("forPassiveScalar")=false, py::arg("passiveScalarChannel")=0,
+		py::arg("advectionScheme")=AdvectionScheme::CENTRAL, py::arg("nonConservative")=false);
 	m.def("SetupAdvectionScalarGrad", &SetupAdvectionScalarEulerImplicitRHS_GRAD,
 		"PISO setup scalar advection gradient (CUDA)",
 		py::arg("domain"), py::arg("timeStep"), py::arg("nonOrthoFlags"));

@@ -25,7 +25,8 @@ const int8_t NON_ORTHO_CENTER_MATRIX = 16;
   * - domain.A: diagonal of C
   */
 void SetupAdvectionMatrixEulerImplicit(std::shared_ptr<Domain> domain, const torch::Tensor &timeStep,
-	const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel);
+	const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel,
+	const AdvectionScheme advectionScheme=AdvectionScheme::CENTRAL, const bool nonConservative=false);
 
 /** Build the RHS of the prediction step for the passive scalar domain.scalarRHS. Adds non-orthogonal components using domain.scalarResult.
   * inputs:
@@ -175,7 +176,8 @@ void SparseOuterProduct(torch::Tensor &a, torch::Tensor &b, std::shared_ptr<CSRm
   * - boundary.transform_grad
   */
 void SetupAdvectionMatrixEulerImplicit_GRAD(std::shared_ptr<Domain> domain, const torch::Tensor &timeStep,
-	const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel);
+	const int8_t nonOrthoFlags, const bool forPassiveScalar, const index_t passiveScalarChannel,
+	const AdvectionScheme advectionScheme=AdvectionScheme::CENTRAL, const bool nonConservative=false);
 
 /**
   * inputs:

@@ -62,6 +62,7 @@ Further forward simulation setups:
 - `airfoil_channel_sample.py`: NACA 0012 airfoil at an angle of attack in a channel, on a 6-block grid refined towards the airfoil. In 2D, or in 3D with a periodic span starting from the 2D flow.
 - `rayleigh_benard_sample.py`: Rayleigh-Bénard convection in 2D or 3D, the temperature is a passive scalar that drives the flow through buoyancy.
 - `turbulent_channel_flow_sample.py`: 3D turbulent channel flow at Re<sub>τ</sub>=180 in a small channel.
+- `rans_sample.py`: Reynolds-averaged (RANS) simulations with k-epsilon and k-omega turbulence models, for a channel at Re<sub>τ</sub>=395 and a backward-facing step.
 
 The backward-facing step and Kármán vortex street setups are adapted from the code of [INC](https://openreview.net/forum?id=s3Uk3lrfjy).  
 The cylinder, airfoil, Rayleigh-Bénard and channel flow setups are the uncontrolled flows of the [FluidGym](https://openreview.net/forum?id=ilEooI8fK1) environments.  
@@ -71,6 +72,34 @@ For a learning setup `learning_sample.py` contains an example of learning a forc
 Explanations how to reproduce the SGS learning for turbulent channel flows from the paper can be found in [TCF.md](TCF.md).
 
 ![Flow around a rotating cylidrical obstacle and an airfoil.](images/obstacle-flow_vis.jpg)
+
+## RANS Turbulence Models
+
+`lib/turbulence/rans.py` contains two-equation eddy viscosity models for simulations of the mean flow:
+- `KEpsilon`: standard k-epsilon (Launder & Spalding 1974) with wall functions
+- `KOmega`: k-omega (Wilcox)
+- `KOmegaSST`: k-omega SST (Menter, Kuntz & Langtry 2003), with resolved walls or wall functions
+- `LaunderSharmaKE`: low-Reynolds-number k-epsilon (Launder & Sharma 1974) for resolved walls
+
+The coefficients, limiters and wall functions follow the models of the same names in OpenFOAM. The models are written for 2D and 3D multi-block grids.  
+**Work in progress:** gradients through complete RANS time steps do not match finite differences yet (test `differentiable` in `tests/rans.py`), and the validation is not finished.
+
+```python
+from lib.turbulence.rans import KOmegaSST, Wall, Inlet, Outlet
+
+# one condition for every fixed boundary of the domain: (block index, side)
+boundaries = {(0,"-x"): Inlet(k=k_in, omega=omega_in), (0,"+x"): Outlet(), (0,"-y"): Wall(), (0,"+y"): Wall()}
+model = KOmegaSST(domain, boundaries, k=k_in, omega=omega_in) # after domain.PrepareSolve()
+sim = PISOtorch_simulation.Simulation(domain, prep_fn=model.register(prep_fn), velocity_advection_non_conservative=True, **model.simulation_args, ...)
+sim.run(iterations)
+model.fields() # k, omega and eddy viscosity for each block
+model.wall_shear_stress() # and y+ for each wall
+```
+
+The model overwrites the viscosities and velocity sources of the blocks, use its `forcing` argument for additional sources. Notes for the simulation:
+- `Wall()` uses wall functions, the first cells should be at y<sup>+</sup>>30 (check `model.wall_y_plus()`). For y<sup>+</sup><1 use `Wall("resolved")`.
+- The simulations are time-accurate, steady solutions are reached by running until the flow does not change anymore. `pressure_reuse_last_step=True` speeds this up.
+- `pressure_diagonal_scaling=True` reduces the iterations of the pressure solve on stretched grids. Non-orthogonal grids may additionally need `pressure_use_BiCG=True`.
 
 ## Overview of the PICT System
 

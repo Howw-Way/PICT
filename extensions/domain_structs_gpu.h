@@ -151,6 +151,13 @@ inline index_t TransformNumValues(const index_t nDims){
 	return nDims*nDims*2+1;
 }
 
+/** Discretization of the advective fluxes in the advection matrix. */
+enum class AdvectionScheme : int8_t{
+	CENTRAL=0, // linear interpolation to the faces, 2nd order
+	HYBRID=1,  // central where the cell Peclet number (face flux / diffusion coefficient) is below 2, upwind without physical diffusion elsewhere
+	UPWIND=2   // 1st order upwind
+};
+
 template <typename scalar_t>
 struct CSRmatrixGPU{
 	scalar_t *value;
@@ -203,6 +210,11 @@ struct FixedBoundaryGPU{
 	};
 	bool hasTransform;
 	scalar_t *transform;
+	scalar_t *viscosity; // optional viscosity at the boundary faces for the velocity diffusion, nullptr: use the viscosity of the adjacent cell
+	bool isViscosityStatic;
+#ifdef WITH_GRAD
+	scalar_t *viscosity_grad;
+#endif //WITH_GRAD
 };
 
 template <typename scalar_t>
@@ -276,6 +288,8 @@ struct BlockGPU{
 	I4 stride;
 	scalar_t *viscosity;
 	bool isViscosityStatic;
+	scalar_t *scalarViscosity; // optional per-channel (and per-cell) viscosity for passive scalars, nullptr: use the domain's
+	bool isScalarViscosityStatic;
 	union{
 		struct {
 			scalar_t *scalarData;
@@ -289,6 +303,7 @@ struct BlockGPU{
 	//scalar_t *velocityUpdate;
 #ifdef WITH_GRAD
 	scalar_t *viscosity_grad;
+	scalar_t *scalarViscosity_grad;
 	union{
 		struct {
 			scalar_t *scalarData_grad;

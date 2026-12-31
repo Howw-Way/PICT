@@ -91,6 +91,8 @@ def flatten_domain(domain, tensor_filter:list, clone:bool=False, empty:bool=Fals
         
         add_tensor(block_dict, "VISCOSITY_BLOCK", block.viscosity)
         add_tensor(block_dict, "VISCOSITY_BLOCK_GRAD", block.viscosityGrad)
+        add_tensor(block_dict, "PASSIVE_SCALAR_VISCOSITY_BLOCK", block.passiveScalarViscosity)
+        add_tensor(block_dict, "PASSIVE_SCALAR_VISCOSITY_BLOCK_GRAD", block.passiveScalarViscosityGrad)
         add_tensor(block_dict, "VELOCITY", block.velocity)
         add_tensor(block_dict, "VELOCITY_GRAD", block.velocityGrad)
         add_tensor(block_dict, "VELOCITY_SOURCE", block.velocitySource)
@@ -110,6 +112,8 @@ def flatten_domain(domain, tensor_filter:list, clone:bool=False, empty:bool=Fals
                 add_tensor(bound_dict, "BOUNDARY_VELOCITY_GRAD", bound.velocityGrad)
                 add_tensor(bound_dict, "BOUNDARY_PASSIVE_SCALAR", bound.passiveScalar)
                 add_tensor(bound_dict, "BOUNDARY_PASSIVE_SCALAR_GRAD", bound.passiveScalarGrad)
+                add_tensor(bound_dict, "BOUNDARY_VISCOSITY", bound.viscosity)
+                add_tensor(bound_dict, "BOUNDARY_VISCOSITY_GRAD", bound.viscosityGrad)
                 
                 block_dict["BOUNDARIES"][boundary_idx] = bound_dict
         
@@ -161,6 +165,8 @@ def set_domain_tensors_from_flat(domain, domain_dict, tensor_list, tensor_filter
         
         set_tensor(block_dict, "VISCOSITY_BLOCK", block.setViscosity, block.clearViscosity)
         set_tensor(block_dict, "VISCOSITY_BLOCK_GRAD", block.setViscosityGrad)
+        set_tensor(block_dict, "PASSIVE_SCALAR_VISCOSITY_BLOCK", block.setPassiveScalarViscosity, block.clearPassiveScalarViscosity)
+        set_tensor(block_dict, "PASSIVE_SCALAR_VISCOSITY_BLOCK_GRAD", block.setPassiveScalarViscosityGrad)
         set_tensor(block_dict, "VELOCITY", block.setVelocity)
         set_tensor(block_dict, "VELOCITY_GRAD", block.setVelocityGrad)
         set_tensor(block_dict, "VELOCITY_SOURCE", block.setVelocitySource, block.clearVelocitySource)
@@ -179,6 +185,8 @@ def set_domain_tensors_from_flat(domain, domain_dict, tensor_list, tensor_filter
                 set_tensor(bound_dict, "BOUNDARY_VELOCITY_GRAD", bound.setVelocityGrad)
                 set_tensor(bound_dict, "BOUNDARY_PASSIVE_SCALAR", bound.setPassiveScalar)
                 set_tensor(bound_dict, "BOUNDARY_PASSIVE_SCALAR_GRAD", bound.setPassiveScalarGrad)
+                set_tensor(bound_dict, "BOUNDARY_VISCOSITY", bound.setViscosity, bound.clearViscosity)
+                set_tensor(bound_dict, "BOUNDARY_VISCOSITY_GRAD", bound.setViscosityGrad)
 
 def _get_solver_tolerance(tol=None, dtype=torch.float32):
     if tol is None:
@@ -242,11 +250,34 @@ def _check_solver_return_infos(solver_infos, transpose, use_BiCG, tol, max_iter,
             fwd_str, transpose, use_BiCG, tol, s)
         s.reset()
 
+def _scale_by_diagonal(csrMat:PISOtorch.CSRmatrix):
+    """returns D^-1/2 A D^-1/2 (stays symmetric if A is) and D^-1/2 with D = |diag(A)|"""
+    row_start = csrMat.row.long()
+    column = csrMat.index.long()
+    row = torch.repeat_interleave(torch.arange(row_start.numel()-1, device=column.device), row_start[1:]-row_start[:-1])
+    on_diag = row==column
+    scale = torch.empty(row_start.numel()-1, dtype=csrMat.value.dtype, device=column.device)
+    scale[row[on_diag]] = csrMat.value[on_diag].abs().rsqrt()
+    return PISOtorch.CSRmatrix((csrMat.value*scale[row]*scale[column]).contiguous(), csrMat.index, csrMat.row), scale
+
 def _linear_solve_wrapper(csrMat:PISOtorch.CSRmatrix, rhs:torch.Tensor, result:torch.Tensor, maxit_torch:torch.Tensor, tol_torch:torch.Tensor,
         convergence_criterion:PISOtorch.ConvergenceCriterion, use_BiCG:bool, 
         matrix_rank_deficient:bool, residual_reset_step:int, transpose:bool, print_residual:bool, return_best_result:bool,
         is_FWD:bool=None, debug_out:bool=False, double_fallback:bool=False,
-        BiCG_with_preconditioner:bool=True, BiCG_precondition_fallback:bool=False):
+        BiCG_with_preconditioner:bool=True, BiCG_precondition_fallback:bool=False, diagonal_scaling:bool=False):
+    
+    if diagonal_scaling and not rhs.eq(0).all():
+        # reduces the number of iterations on stretched grids
+        with torch.no_grad():
+            scaledMat, scale = _scale_by_diagonal(csrMat)
+            scale_all = scale.repeat(rhs.numel()//scale.numel()).reshape(rhs.shape) # multiple RHS
+            scaled_result = (result/scale_all).contiguous()
+            # keep the meaning of the tolerance (approximately)
+            _linear_solve_wrapper(scaledMat, (rhs*scale_all).contiguous(), scaled_result, maxit_torch, tol_torch*scale.pow(2).mean().sqrt().cpu(), convergence_criterion, use_BiCG,
+                matrix_rank_deficient, residual_reset_step, transpose, print_residual, return_best_result, is_FWD=is_FWD, debug_out=debug_out, double_fallback=double_fallback,
+                BiCG_with_preconditioner=BiCG_with_preconditioner, BiCG_precondition_fallback=BiCG_precondition_fallback)
+            result.copy_(scaled_result*scale_all)
+        return
     
     if not rhs.eq(0).all():
         #with SAMPLE("PISOtorch.SolveLinear"):
@@ -293,7 +324,7 @@ def _linear_solve_wrapper(csrMat:PISOtorch.CSRmatrix, rhs:torch.Tensor, result:t
         result.zero_()
 
 def linear_solve_GPU(csrMat:PISOtorch.CSRmatrix, rhs:torch.Tensor, transpose=False, use_BiCG=False, tol=None, max_iter=5000,
-        return_best_result=False, double_fallback:bool=False, BiCG_with_preconditioner:bool=True, BiCG_precondition_fallback:bool=False):
+        return_best_result=False, double_fallback:bool=False, BiCG_with_preconditioner:bool=True, BiCG_precondition_fallback:bool=False, diagonal_scaling:bool=False):
     
     A = csrMat.clone() # detaches and clones all held tensors
     A.detach()
@@ -318,7 +349,7 @@ def linear_solve_GPU(csrMat:PISOtorch.CSRmatrix, rhs:torch.Tensor, transpose=Fal
                 _linear_solve_wrapper(A, b, x, maxit_torch, tol_torch, convergence_criterion,
                     use_BiCG, matrix_rank_deficient, 0, transpose, False, return_best_result,
                     is_FWD=True, debug_out=False, double_fallback=double_fallback,
-                    BiCG_with_preconditioner=BiCG_with_preconditioner, BiCG_precondition_fallback=BiCG_precondition_fallback)
+                    BiCG_with_preconditioner=BiCG_with_preconditioner, BiCG_precondition_fallback=BiCG_precondition_fallback, diagonal_scaling=diagonal_scaling)
                 
                 
                 #ctx.save_for_backward(A_val, b, x)
@@ -348,7 +379,7 @@ def linear_solve_GPU(csrMat:PISOtorch.CSRmatrix, rhs:torch.Tensor, transpose=Fal
                         _linear_solve_wrapper(A, grad_x, grad_b, maxit_torch, tol_torch, convergence_criterion,
                             use_BiCG, matrix_rank_deficient, 0, not transpose, False, return_best_result, 
                             is_FWD=False, debug_out=False, double_fallback=double_fallback,
-                            BiCG_with_preconditioner=BiCG_with_preconditioner, BiCG_precondition_fallback=BiCG_precondition_fallback)
+                            BiCG_with_preconditioner=BiCG_with_preconditioner, BiCG_precondition_fallback=BiCG_precondition_fallback, diagonal_scaling=diagonal_scaling)
                     
                     
                     #print("grad_b", grad_b)
@@ -374,22 +405,27 @@ def linear_solve_GPU(csrMat:PISOtorch.CSRmatrix, rhs:torch.Tensor, transpose=Fal
     return LinearSolveFunction.apply(csrMat.value, rhs)
 
 _EXCLUDED_GRADIENTS["SetupAdvectionMatrix"] = (set(), set())
-def SetupAdvectionMatrix(domain, time_step, non_ortho_flags, forPassiveScalar=False, passiveScalarChannel=0):
-
+def SetupAdvectionMatrix(domain, time_step, non_ortho_flags, forPassiveScalar=False, passiveScalarChannel=0,
+        advectionScheme=PISOtorch.AdvectionScheme.CENTRAL, nonConservative=False):
+    """
+    advectionScheme: discretization of the advective fluxes. CENTRAL is 2nd order, HYBRID switches to upwind where the cell Peclet number is above 2, UPWIND is 1st order upwind.
+        HYBRID and UPWIND (with nonConservative=True) give an M-matrix on orthogonal grids, i.e. they can not create new extrema.
+    nonConservative: subtract the discrete divergence, i.e. advect with u*grad(x) instead of div(u*x).
+    """
     # input tensors that need to be tracked by pytorch
     tracked_tensor_filter = ["VELOCITY", "BOUNDARY_VELOCITY", "VISCOSITY"]
     if forPassiveScalar:
-        tracked_tensor_filter.append("PASSIVE_SCALAR_VISCOSITY")
+        tracked_tensor_filter += ["PASSIVE_SCALAR_VISCOSITY", "PASSIVE_SCALAR_VISCOSITY_BLOCK"]
     else:
-        tracked_tensor_filter.append("VISCOSITY_BLOCK")
+        tracked_tensor_filter += ["VISCOSITY_BLOCK", "BOUNDARY_VISCOSITY"]
     
     # the filter to get the gradient tensors corresponding to the tracked input tensors
     grad_tensor_filter = [s+"_GRAD" for s in tracked_tensor_filter]
     
     domain_dict, tracked_tensors = flatten_domain(domain, tracked_tensor_filter)
     
-    # filter for any forward tensors that need to be saved for backwards
-    backwards_tensor_filter = []
+    # filter for any forward tensors that need to be saved for backwards. The central scheme is linear in velocity and viscosity
+    backwards_tensor_filter = [] if advectionScheme==PISOtorch.AdvectionScheme.CENTRAL else list(tracked_tensor_filter)
     
     class SetupAdvectionMatrixFunction(torch.autograd.Function):
         @staticmethod
@@ -400,9 +436,16 @@ def SetupAdvectionMatrix(domain, time_step, non_ortho_flags, forPassiveScalar=Fa
                 domain.CreateA()
                 domain.C.CreateValue()
                 domain.UpdateDomainData()
-                PISOtorch.SetupAdvectionMatrix(domain, time_step, non_ortho_flags, forPassiveScalar=forPassiveScalar, passiveScalarChannel=passiveScalarChannel)
+                PISOtorch.SetupAdvectionMatrix(domain, time_step, non_ortho_flags, forPassiveScalar=forPassiveScalar, passiveScalarChannel=passiveScalarChannel,
+                    advectionScheme=advectionScheme, nonConservative=nonConservative)
                 
-                saved_tensors = []
+                if backwards_tensor_filter:
+                    domain_dict, saved_tensors = flatten_domain(domain, backwards_tensor_filter)
+                    ctx.saved_tensors_domain_dict = domain_dict
+                else:
+                    ctx.saved_tensors_domain_dict = None
+                    saved_tensors = []
+                
                 saved_tensors.append(time_step)
                 ctx.save_for_backward(*saved_tensors)
             
@@ -417,6 +460,8 @@ def SetupAdvectionMatrix(domain, time_step, non_ortho_flags, forPassiveScalar=Fa
                 with SAMPLE("SetupAdvectionMatrix-BWD"):
                     if _LOG_DEBUG: _LOG.info("SetupAdvectionMatrix backward")
                     time_step = ctx.saved_tensors[-1]
+                    if ctx.saved_tensors_domain_dict is not None:
+                        set_domain_tensors_from_flat(domain, ctx.saved_tensors_domain_dict, ctx.saved_tensors)
                     #domain.setAGrad(A_grad)
                     _set_gradient_input(A_grad, domain.setAGrad, "SetupAdvectionMatrix", "A_GRAD")
                     #domain.CGrad.setValue(C_val_grad)
@@ -425,7 +470,8 @@ def SetupAdvectionMatrix(domain, time_step, non_ortho_flags, forPassiveScalar=Fa
                     domain.CreateVelocityGradOnBlocks()
                     domain.CreateVelocityGradOnBoundaries()
                     domain.UpdateDomainData()
-                    PISOtorch.SetupAdvectionMatrixGrad(domain, time_step, non_ortho_flags, forPassiveScalar=forPassiveScalar, passiveScalarChannel=passiveScalarChannel)
+                    PISOtorch.SetupAdvectionMatrixGrad(domain, time_step, non_ortho_flags, forPassiveScalar=forPassiveScalar, passiveScalarChannel=passiveScalarChannel,
+                        advectionScheme=advectionScheme, nonConservative=nonConservative)
                     #block_velocity_grad = [block.velocityGrad for block in domain.getBlocks()]
                     _, grad_tensors = flatten_domain(domain, grad_tensor_filter, exclusion_list=_EXCLUDED_GRADIENTS["SetupAdvectionMatrix"][1])
             else:
@@ -458,7 +504,7 @@ def SetupAdvectionScalar(domain, time_step, non_ortho_flags):
     #_LOG.info("SetupAdvectionScalar is_non_ortho: %s",is_non_ortho)
     # additionally uses domain.scalarResult for non-orthogonal handling on the RHS
 
-    tracked_tensor_filter = ["PASSIVE_SCALAR", "BOUNDARY_PASSIVE_SCALAR", "BOUNDARY_VELOCITY", "VISCOSITY", "PASSIVE_SCALAR_VISCOSITY"]
+    tracked_tensor_filter = ["PASSIVE_SCALAR", "BOUNDARY_PASSIVE_SCALAR", "BOUNDARY_VELOCITY", "VISCOSITY", "PASSIVE_SCALAR_VISCOSITY", "PASSIVE_SCALAR_VISCOSITY_BLOCK"]
     if is_non_ortho:
         tracked_tensor_filter.append("PASSIVE_SCALAR_RESULT")
     
@@ -466,7 +512,7 @@ def SetupAdvectionScalar(domain, time_step, non_ortho_flags):
     
     domain_dict, tracked_tensors = flatten_domain(domain, tracked_tensor_filter)
     
-    backwards_tensor_filter = ["BOUNDARY_PASSIVE_SCALAR", "BOUNDARY_VELOCITY", "VISCOSITY", "PASSIVE_SCALAR_VISCOSITY"]
+    backwards_tensor_filter = ["BOUNDARY_PASSIVE_SCALAR", "BOUNDARY_VELOCITY", "VISCOSITY", "PASSIVE_SCALAR_VISCOSITY", "PASSIVE_SCALAR_VISCOSITY_BLOCK"]
     if is_non_ortho:
         backwards_tensor_filter.append("PASSIVE_SCALAR_RESULT")
 
@@ -545,7 +591,7 @@ def SetupAdvectionVelocity(domain, time_step, non_ortho_flags, apply_pressure_gr
     
     is_non_ortho = check_non_ortho_rhs(non_ortho_flags)
 
-    tracked_tensor_filter = ["VELOCITY", "VELOCITY_SOURCE", "BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK"]
+    tracked_tensor_filter = ["VELOCITY", "VELOCITY_SOURCE", "BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK", "BOUNDARY_VISCOSITY"]
     if is_non_ortho:
         tracked_tensor_filter.append("VELOCITY_RESULT")
     
@@ -553,7 +599,7 @@ def SetupAdvectionVelocity(domain, time_step, non_ortho_flags, apply_pressure_gr
         
     domain_dict, tracked_tensors = flatten_domain(domain, tracked_tensor_filter)
     
-    backwards_tensor_filter = ["BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK"]
+    backwards_tensor_filter = ["BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK", "BOUNDARY_VISCOSITY"]
     backwards_tensor_filter.append("VELOCITY_SOURCE") # DEBUG: value not needed but needs to be set to receive gradients
     if is_non_ortho:
         backwards_tensor_filter.append("VELOCITY_RESULT")
@@ -806,7 +852,7 @@ def SetupPressureCorrection(domain, time_step, non_ortho_flags, use_face_transfo
     
     is_non_ortho = check_non_ortho_rhs(non_ortho_flags)
 
-    tracked_tensor_filter = ["VELOCITY", "VELOCITY_SOURCE", "VELOCITY_RESULT", "BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK", "A", "C"] #"C"
+    tracked_tensor_filter = ["VELOCITY", "VELOCITY_SOURCE", "VELOCITY_RESULT", "BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK", "BOUNDARY_VISCOSITY", "A", "C"] #"C"
     if is_non_ortho:
         tracked_tensor_filter.append("PRESSURE_RESULT")
     
@@ -814,7 +860,7 @@ def SetupPressureCorrection(domain, time_step, non_ortho_flags, use_face_transfo
         
     domain_dict, tracked_tensors = flatten_domain(domain, tracked_tensor_filter)
     
-    backwards_tensor_filter = ["BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK", "A", "C", "VELOCITY_RESULT", "PRESSURE_RHS"]
+    backwards_tensor_filter = ["BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK", "BOUNDARY_VISCOSITY", "A", "C", "VELOCITY_RESULT", "PRESSURE_RHS"]
     backwards_tensor_filter.append("VELOCITY_SOURCE") # DEBUG: value not needed but needs to be set to receive gradients
     if is_non_ortho:
         tracked_tensor_filter.append("PRESSURE_RESULT")
@@ -984,7 +1030,7 @@ def SetupPressureRHS(domain, time_step, non_ortho_flags, use_face_transform=Fals
     
     is_non_ortho = check_non_ortho_rhs(non_ortho_flags)
 
-    tracked_tensor_filter = ["VELOCITY", "VELOCITY_SOURCE", "VELOCITY_RESULT", "BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK", "C", "A"] #
+    tracked_tensor_filter = ["VELOCITY", "VELOCITY_SOURCE", "VELOCITY_RESULT", "BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK", "BOUNDARY_VISCOSITY", "C", "A"] #
     if is_non_ortho:
         tracked_tensor_filter.append("PRESSURE_RESULT")
     
@@ -992,7 +1038,7 @@ def SetupPressureRHS(domain, time_step, non_ortho_flags, use_face_transform=Fals
         
     domain_dict, tracked_tensors = flatten_domain(domain, tracked_tensor_filter)
     
-    backwards_tensor_filter = ["BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK", "A", "C", "VELOCITY_RESULT", "PRESSURE_RHS"]
+    backwards_tensor_filter = ["BOUNDARY_VELOCITY", "VISCOSITY", "VISCOSITY_BLOCK", "BOUNDARY_VISCOSITY", "A", "C", "VELOCITY_RESULT", "PRESSURE_RHS"]
     backwards_tensor_filter.append("VELOCITY_SOURCE") # DEBUG: value not needed but needs to be set to receive gradients
     #if is_non_ortho:
     #    tracked_tensor_filter.append("PRESSURE_RESULT")

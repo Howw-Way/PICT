@@ -390,6 +390,10 @@ std::shared_ptr<Boundary> FixedBoundary::Copy() const {
 	optional<torch::Tensor> t = m_transform;
 	std::shared_ptr<FixedBoundary> newBound = std::make_shared<FixedBoundary>(v, m_velocityType, s, nullopt, t, getParentDomain());
 	if(hasPassiveScalar()){ newBound->setPassiveScalarType(m_passiveScalarTypes.value());}
+	if(hasViscosity()){
+		torch::Tensor visc = m_viscosity.value();
+		newBound->setViscosity(visc);
+	}
 	return newBound;
 }
 
@@ -400,6 +404,10 @@ std::shared_ptr<Boundary> FixedBoundary::Clone() const {
 	optional<torch::Tensor> t = cloneOptionalTensor(m_transform);
 	std::shared_ptr<FixedBoundary> newBound = std::make_shared<FixedBoundary>(v, m_velocityType, s, nullopt, t, getParentDomain());
 	if(hasPassiveScalar()){ newBound->setPassiveScalarType(m_passiveScalarTypes.value());}
+	if(hasViscosity()){
+		torch::Tensor visc = m_viscosity.value().clone();
+		newBound->setViscosity(visc);
+	}
 	return newBound;
 }
 
@@ -407,11 +415,13 @@ void FixedBoundary::DetachFwd() {
 	m_velocity = m_velocity.detach();
 	m_pressure = m_pressure.detach();
 	if(hasPassiveScalar()) { m_passiveScalar = m_passiveScalar.value().detach(); }
+	if(m_viscosity){ m_viscosity = m_viscosity.value().detach(); }
 	if(m_transform){ m_transform = m_transform.value().detach(); }
 }
 void FixedBoundary::DetachGrad() {
 	m_velocity_grad = m_velocity_grad.detach();
 	if(m_passiveScalar_grad) { m_passiveScalar_grad = m_passiveScalar_grad.value().detach(); }
+	if(m_viscosity_grad) { m_viscosity_grad = m_viscosity_grad.value().detach(); }
 }
 void FixedBoundary::Detach() {
 	DetachFwd();
@@ -445,6 +455,32 @@ void FixedBoundary::setVelocity(torch::Tensor &t){
 	isTensorChanged=true;
 }
 
+void FixedBoundary::setViscosity(torch::Tensor &t){
+	const index_t spatialDims = getSpatialDims();
+	CHECK_INPUT_CUDA(t);
+	TORCH_CHECK(t.dim()==2 || t.dim()==(2+spatialDims), "Boundary viscosity must be either static (shape NC) or varying (shape NCDHW).");
+	TORCH_CHECK(t.size(0)==1, "Batches are not yet supported (boundary viscosity).");
+	TORCH_CHECK(t.size(1)==1, "Boundary viscosity must have a single channel.");
+	TORCH_CHECK(t.scalar_type()==getDtype(), "Boundary viscosity dtype must match domain.");
+	if(t.dim()!=2){
+		TORCH_CHECK(hasSize(), "A varying boundary viscosity needs a boundary with a known size. Set a varying velocity or a transformation first.");
+		TORCH_CHECK(checkTensorSpatialSize(t, getSizes(), true), "Boundary viscosity spatial dimensions must match existing fields.");
+	}
+	m_viscosity = t;
+#ifdef WITH_GRAD
+	if(m_viscosity_grad && m_viscosity_grad.value().dim()!=t.dim()){ m_viscosity_grad = nullopt; } // recreated when needed
+#endif //WITH_GRAD
+	isTensorChanged=true;
+}
+void FixedBoundary::clearViscosity(){
+	if(hasViscosity()){
+		m_viscosity = nullopt;
+#ifdef WITH_GRAD
+		m_viscosity_grad = nullopt;
+#endif //WITH_GRAD
+		isTensorChanged=true;
+	}
+}
 void FixedBoundary::setVelocityType(const BoundaryConditionType velocityType){
 	TORCH_CHECK(velocityType==BoundaryConditionType::DIRICHLET, "Invalid velocity boundary type: Currently only Dirichlet boundaries are supported");
 	m_velocityType = velocityType;
@@ -464,6 +500,28 @@ void FixedBoundary::CreateVelocity(const bool createStatic){
 }
 
 #ifdef WITH_GRAD
+void FixedBoundary::setViscosityGrad(torch::Tensor &t){
+	CHECK_INPUT_CUDA(t);
+	TORCH_CHECK(m_viscosity.has_value(), "FixedBoundary does not have a viscosity tensor.");
+	CheckTensor(t, 1, m_viscosity.value(), "FixedBoundary.viscosity_grad");
+	
+	m_viscosity_grad = t;
+	isTensorChanged=true;
+}
+void FixedBoundary::CreateViscosityGrad(){
+	if(m_viscosity){
+		torch::Tensor viscosity_grad = torch::zeros_like(m_viscosity.value());
+		setViscosityGrad(viscosity_grad);
+	} else {
+		clearViscosityGrad();
+	}
+}
+void FixedBoundary::clearViscosityGrad(){
+	if(hasViscosityGrad()){
+		m_viscosity_grad = nullopt;
+		isTensorChanged = true;
+	}
+}
 void FixedBoundary::setVelocityGrad(torch::Tensor &t){
 	CHECK_INPUT_CUDA(t);
 	index_t spatialDims = getSpatialDims();
@@ -1221,6 +1279,10 @@ std::shared_ptr<Block> Block::Copy() const {
 		torch::Tensor visc = m_viscosity.value();
 		cBlock->setViscosity(visc);
 	}
+	if(hasPassiveScalarViscosity()){
+		torch::Tensor visc = m_passiveScalarViscosity.value();
+		cBlock->setPassiveScalarViscosity(visc);
+	}
 	// copy prescibed boudaries. connected is handled on domain level, periodic is default.
 	for(index_t i=0;i<static_cast<index_t>(boundaries.size());++i){
 		BoundaryType bt = boundaries[i]->type;
@@ -1251,6 +1313,10 @@ std::shared_ptr<Block> Block::Clone() const {
 		torch::Tensor visc = m_viscosity.value().clone();
 		cBlock->setViscosity(visc);
 	}
+	if(hasPassiveScalarViscosity()){
+		torch::Tensor visc = m_passiveScalarViscosity.value().clone();
+		cBlock->setPassiveScalarViscosity(visc);
+	}
 	// copy prescibed boudaries. connected is handled on domain level, periodic is default.
 	for(index_t i=0;i<static_cast<index_t>(boundaries.size());++i){
 		BoundaryType bt = boundaries[i]->type;
@@ -1275,6 +1341,8 @@ void Block::DetachFwd() {
 	if(velocitySource){ velocitySource = velocitySource.value().detach(); }
 	pressure = pressure.detach();
 	if(hasPassiveScalar()) { passiveScalar = passiveScalar.value().detach(); }
+	if(m_viscosity){ m_viscosity = m_viscosity.value().detach(); }
+	if(m_passiveScalarViscosity){ m_passiveScalarViscosity = m_passiveScalarViscosity.value().detach(); }
 	if(m_vertexCoordinates){ m_vertexCoordinates = m_vertexCoordinates.value().detach(); }
 	if(m_transform){ m_transform = m_transform.value().detach(); }
 	if(m_faceTransform){ m_faceTransform = m_faceTransform.value().detach(); }
@@ -1288,6 +1356,8 @@ void Block::DetachGrad() {
 	if(velocitySource_grad){ velocitySource_grad = velocitySource_grad.value().detach(); }
 	if(!IsTensorEmpty(pressure_grad)){ pressure_grad = pressure_grad.detach(); }
 	if(hasPassiveScalar()) { passiveScalar_grad = passiveScalar_grad.detach(); }
+	if(m_viscosity_grad){ m_viscosity_grad = m_viscosity_grad.value().detach(); }
+	if(m_passiveScalarViscosity_grad){ m_passiveScalarViscosity_grad = m_passiveScalarViscosity_grad.value().detach(); }
 	
 	for(const auto &bound : getFixedBoundaries()){
 		bound.second->DetachGrad();
@@ -1416,6 +1486,27 @@ void Block::clearViscosity(){
 	
 }
 
+void Block::setPassiveScalarViscosity(const torch::Tensor &v){
+	const index_t channels = getPassiveScalarChannels();
+	TORCH_CHECK(channels>0, "Passive scalars are not active.");
+	CheckDataTensor(v, channels, true, "BlockPassiveScalarViscosity");
+	
+	m_passiveScalarViscosity = v;
+#ifdef WITH_GRAD
+	if(m_passiveScalarViscosity_grad && m_passiveScalarViscosity_grad.value().dim()!=v.dim()){ m_passiveScalarViscosity_grad = nullopt; } // recreated when needed
+#endif //WITH_GRAD
+	isTensorChanged = true;
+}
+void Block::clearPassiveScalarViscosity(){
+	if(hasPassiveScalarViscosity()){
+		m_passiveScalarViscosity = nullopt;
+#ifdef WITH_GRAD
+		m_passiveScalarViscosity_grad = nullopt;
+#endif //WITH_GRAD
+		isTensorChanged = true;
+	}
+}
+
 void Block::setPressure(torch::Tensor &p){
 	CheckDataTensor(p, 1, false, "Pressure");
 	pressure = p;
@@ -1518,6 +1609,29 @@ void Block::CreateViscosityGrad(){
 void Block::clearViscosityGrad(){
 	if(hasViscosityGrad()){
 		m_viscosity_grad = nullopt;
+		isTensorChanged = true;
+	}
+}
+
+void Block::setPassiveScalarViscosityGrad(const torch::Tensor &t){
+	CHECK_INPUT_CUDA(t);
+	TORCH_CHECK(m_passiveScalarViscosity.has_value(), "Block does not have a passive scalar viscosity tensor");
+	CheckTensor(t, getPassiveScalarChannels(), m_passiveScalarViscosity.value(), "Block.passiveScalarViscosity_grad");
+	
+	m_passiveScalarViscosity_grad = t;
+	isTensorChanged=true;
+}
+void Block::CreatePassiveScalarViscosityGrad(){
+	if(m_passiveScalarViscosity){
+		torch::Tensor viscosity_grad = torch::zeros_like(m_passiveScalarViscosity.value());
+		setPassiveScalarViscosityGrad(viscosity_grad);
+	} else {
+		clearPassiveScalarViscosityGrad();
+	}
+}
+void Block::clearPassiveScalarViscosityGrad(){
+	if(hasPassiveScalarViscosityGrad()){
+		m_passiveScalarViscosity_grad = nullopt;
 		isTensorChanged = true;
 	}
 }
@@ -2877,6 +2991,10 @@ void Domain::CreateViscosityGrad(){
 	setViscosityGrad(v_grad);
 	for(auto block : blocks){
 		block->CreateViscosityGrad();
+		block->CreatePassiveScalarViscosityGrad();
+		for(const auto &bound : block->getFixedBoundaries()){
+			bound.second->CreateViscosityGrad();
+		}
 	}
 	CreatePassiveScalarViscosityGrad();
 }
@@ -3116,6 +3234,8 @@ void Domain::UpdateDomainGPU(){
 		p_blockCPU->stride = block->getStrides();
 		p_blockCPU->viscosity = block->getViscosityDataPtr<scalar_t>();
 		p_blockCPU->isViscosityStatic = block->isViscosityStatic();
+		p_blockCPU->scalarViscosity = block->getPassiveScalarViscosityDataPtr<scalar_t>();
+		p_blockCPU->isScalarViscosityStatic = block->isPassiveScalarViscosityStatic();
 		p_blockCPU->velocity = block->velocity.data_ptr<scalar_t>();
 		p_blockCPU->velocitySource = block->getVelocitySourceDataPtr<scalar_t>();
 		p_blockCPU->isVelocitySourceStatic = block->velocitySourceStatic;
@@ -3123,6 +3243,7 @@ void Domain::UpdateDomainGPU(){
 		p_blockCPU->scalarData = block->getPassiveScalarDataPtr<scalar_t>(); //passiveScalar.data_ptr<scalar_t>();
 #ifdef WITH_GRAD
 		p_blockCPU->viscosity_grad = block->getViscosityGradDataPtr<scalar_t>();
+		p_blockCPU->scalarViscosity_grad = block->getPassiveScalarViscosityGradDataPtr<scalar_t>();
 		p_blockCPU->velocity_grad = getTensorDataPtr<scalar_t>(block->velocity_grad);
 		p_blockCPU->velocitySource_grad = block->getVelocitySourceGradDataPtr<scalar_t>();
 		p_blockCPU->pressure_grad = getTensorDataPtr<scalar_t>(block->pressure_grad);
@@ -3171,7 +3292,11 @@ void Domain::UpdateDomainGPU(){
 				fb.passiveScalar.grad = bound->getPassiveScalarGradDataPtr<scalar_t>();
 				fb.velocity.grad = getTensorDataPtr<scalar_t>(bound->m_velocity_grad);
 				fb.pressure.grad = nullptr;
+				fb.viscosity_grad = bound->getViscosityGradDataPtr<scalar_t>();
 #endif
+				
+				fb.viscosity = bound->getViscosityDataPtr<scalar_t>();
+				fb.isViscosityStatic = bound->isViscosityStatic();
 				
 				fb.hasTransform = bound->hasTransform();
 				fb.transform = bound->getTransformDataPtr<scalar_t>();

@@ -144,12 +144,15 @@ struct FixedBoundary : Boundary {
 	void makeVelocityVarying(optional<I4> size);
 	GET_DATA_PRT(Velocity, m_velocity); //getVelocityDataPtr()
 
-	/*
+	/** optional viscosity at the boundary faces, static (NC) or varying (NCDHW) with C=1.
+	Used for the diffusion of velocity over this boundary, e.g. to set the wall shear stress from a wall function.
+	If unspecified the viscosity of the adjacent cell is used.*/
 	optional<torch::Tensor> m_viscosity;
-	void setViscosity(const torch::Tensor &viscosity);
+	void setViscosity(torch::Tensor &viscosity);
 	bool hasViscosity() const { return m_viscosity.has_value(); };
 	bool isViscosityStatic() const { return m_viscosity ? m_viscosity.value().dim()==2 : true; };
-	*/
+	void clearViscosity();
+	GET_OPTIONAL_DATA_PRT(Viscosity, m_viscosity);
 	torch::Tensor GetFluxes() const;
 	
 private:
@@ -195,6 +198,12 @@ public:
 	GET_OPTIONAL_DATA_PRT(PassiveScalarGrad, m_passiveScalar_grad);
 	void setPassiveScalarGrad(torch::Tensor &t);
 	void CreatePassiveScalarGrad();
+	optional<torch::Tensor> m_viscosity_grad;
+	GET_OPTIONAL_DATA_PRT(ViscosityGrad, m_viscosity_grad);
+	void setViscosityGrad(torch::Tensor &t);
+	bool hasViscosityGrad() const { return m_viscosity_grad.has_value(); };
+	void CreateViscosityGrad();
+	void clearViscosityGrad();
 	
 #endif //WITH_GRAD
 	
@@ -411,8 +420,13 @@ public:
 	GET_OPTIONAL_DATA_PRT(PassiveScalar, passiveScalar);
 	
 	optional<torch::Tensor> m_passiveScalarViscosity = nullopt;
+	/** optional viscosity for the passive scalars of this block, static (NC) or per-cell (NCDHW) with one channel per passive scalar channel.
+	Takes precedence over the passive scalar viscosity of the domain.*/
+	void setPassiveScalarViscosity(const torch::Tensor &viscosity);
 	bool hasPassiveScalarViscosity() const { return m_passiveScalarViscosity.has_value(); };
-	//TODO: per-cell passive scalar viscosity?
+	bool isPassiveScalarViscosityStatic() const { return m_passiveScalarViscosity ? m_passiveScalarViscosity.value().dim()==2 : true; };
+	void clearPassiveScalarViscosity();
+	GET_OPTIONAL_DATA_PRT(PassiveScalarViscosity, m_passiveScalarViscosity);
 	
 #ifdef WITH_GRAD
 	torch::Tensor velocity_grad = torch::empty(0);
@@ -426,6 +440,13 @@ public:
 	bool hasViscosityGrad() const { return m_viscosity_grad.has_value(); };
 	void clearViscosityGrad();
 	GET_OPTIONAL_DATA_PRT(ViscosityGrad, m_viscosity_grad);
+	
+	optional<torch::Tensor> m_passiveScalarViscosity_grad;
+	void setPassiveScalarViscosityGrad(const torch::Tensor &viscosity_grad);
+	void CreatePassiveScalarViscosityGrad();
+	bool hasPassiveScalarViscosityGrad() const { return m_passiveScalarViscosity_grad.has_value(); };
+	void clearPassiveScalarViscosityGrad();
+	GET_OPTIONAL_DATA_PRT(PassiveScalarViscosityGrad, m_passiveScalarViscosity_grad);
 	
 	optional<torch::Tensor> velocitySource_grad;
 	void setVelocitySourceGrad(torch::Tensor &vsg);
@@ -646,7 +667,8 @@ struct Domain : public std::enable_shared_from_this<Domain>{
 	optional<torch::Tensor> passiveScalarViscosity;
 	GET_OPTIONAL_DATA_PRT(PassiveScalarViscosity, passiveScalarViscosity);
 	bool hasPassiveScalarViscosity() const { return passiveScalarViscosity.has_value(); };
-	bool isPassiveScalarViscosityStatic() const { return passiveScalarViscosity ? passiveScalarViscosity.value().size(0)==1 : true; };
+	/** true if all channels of the passive scalar have the same viscosity, i.e. can use the same advection matrix. */
+	bool isPassiveScalarViscosityStatic() const { return !hasPassiveScalarBlockViscosity() && (passiveScalarViscosity ? passiveScalarViscosity.value().size(0)==1 : true); };
 	void setScalarViscosity(torch::Tensor &viscosity);
 	void clearScalarViscosity();
 	bool hasPassiveScalarBlockViscosity() const;

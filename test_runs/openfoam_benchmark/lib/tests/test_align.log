@@ -1,0 +1,8 @@
+field statistics ok
+95 % interval of the mean covers the truth: 91.8 % (counting samples as independent: 24.5 %)
+true difference   0 %, fluctuation 10 %: {'ALIGNED': 0.94, 'CLOSE': 0.04666666666666667}
+true difference   5 %, fluctuation 10 %: {'ALIGNED': 0.08, 'CLOSE': 0.9066666666666666, 'INCONCLUSIVE': 0.03333333333333333}
+true difference   7 %, fluctuation  3 %: {'CLOSE': 1.0}
+true difference  10 %, fluctuation 10 %: {'CLOSE': 0.05333333333333334, 'NOT ALIGNED': 0.05333333333333334, 'INCONCLUSIVE': 0.86}
+true difference  30 %, fluctuation 10 %: {'NOT ALIGNED': 1.0}
+true difference   0 %, fluctuation 60 %: {'INCONCLUSIVE': 1.0}

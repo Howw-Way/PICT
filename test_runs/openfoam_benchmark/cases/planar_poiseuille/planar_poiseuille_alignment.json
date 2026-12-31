@@ -1,0 +1,147 @@
+{
+ "case": "planar_poiseuille",
+ "title": "Start-up of plane Poiseuille flow",
+ "kind": "transient",
+ "t_start": 0.0,
+ "limits": {
+  "field_nrmse": [
+   0.05,
+   0.1
+  ],
+  "quantity": [
+   0.02,
+   0.05
+  ],
+  "mean_equivalence": [
+   0.05,
+   0.1
+  ]
+ },
+ "overall": {
+  "stock": {
+   "verdict": "ALIGNED",
+   "decided_by": "velocity"
+  },
+  "with lagged symmetry condition": {
+   "verdict": "NOT ALIGNED",
+   "decided_by": "velocity"
+  }
+ },
+ "fields": {
+  "velocity": {
+   "unit": "m/s",
+   "openfoam_mesh_error": null,
+   "stock": {
+    "S": 1.5370214209790298,
+    "nrmse": 0.0017314224963207183,
+    "nrmse_last": 0.0025337336674339283,
+    "bias": 0.0014863634754114434,
+    "amplitude_ratio": 0.9995234056055482,
+    "ccc": 0.9999985003754366,
+    "p95": 0.002838454446802833,
+    "max": 0.003236333655497852,
+    "max_time_index": 399,
+    "max_cell": 39,
+    "max_position": [
+     0.9769867738704999
+    ],
+    "score": 0.0025337336674339283,
+    "verdict": "ALIGNED"
+   },
+   "with lagged symmetry condition": {
+    "S": 1.5370214209790298,
+    "nrmse": 0.0959709323353206,
+    "nrmse_last": 0.14579250755991013,
+    "bias": 0.06341429207672063,
+    "amplitude_ratio": 0.9531599655122209,
+    "ccc": 0.9951872223855245,
+    "p95": 0.22091261440032742,
+    "max": 0.2920005636345403,
+    "max_time_index": 399,
+    "max_cell": 39,
+    "max_position": [
+     0.9769867738704999
+    ],
+    "score": 0.14579250755991013,
+    "verdict": "NOT ALIGNED"
+   }
+  }
+ },
+ "quantities": {
+  "flow rate": {
+   "unit": "m\u00b2/s",
+   "reference": 6.636498643845838,
+   "independent_of_field": false,
+   "stock": {
+    "OpenFOAM": 6.637671099205777,
+    "PICT": 6.634058606143961,
+    "rel_diff": -0.000544241045966863,
+    "score": 0.000544241045966863,
+    "verdict": "ALIGNED"
+   },
+   "with lagged symmetry condition": {
+    "OpenFOAM": 6.637671099205777,
+    "PICT": 6.45750480571415,
+    "rel_diff": -0.027142998018263493,
+    "score": 0.027142998018263493,
+    "verdict": "CLOSE"
+   }
+  },
+  "wall shear stress": {
+   "unit": "m\u00b2/s\u00b2",
+   "reference": 2.5204391010127427,
+   "independent_of_field": true,
+   "stock": {
+    "OpenFOAM": 2.519857988889798,
+    "PICT": 2.519359593634584,
+    "rel_diff": -0.0001977870409410679,
+    "score": 0.0001977870409410679,
+    "verdict": "ALIGNED"
+   },
+   "with lagged symmetry condition": {
+    "OpenFOAM": 2.519857988889798,
+    "PICT": 2.4967629479359887,
+    "rel_diff": -0.009165215284209155,
+    "score": 0.009165215284209155,
+    "verdict": "ALIGNED"
+   }
+  },
+  "centreline velocity": {
+   "unit": "m/s",
+   "reference": 9.25664224806817,
+   "independent_of_field": false,
+   "stock": {
+    "OpenFOAM": 9.25714285713,
+    "PICT": 9.252168542976065,
+    "rel_diff": -0.0005373487511974895,
+    "score": 0.0005373487511974895,
+    "verdict": "ALIGNED"
+   },
+   "with lagged symmetry condition": {
+    "OpenFOAM": 9.25714285713,
+    "PICT": 8.808331735885762,
+    "rel_diff": -0.04848268285052522,
+    "score": 0.04848268285052522,
+    "verdict": "CLOSE"
+   }
+  }
+ },
+ "controls": {
+  "exact solution with twice the viscosity": {
+   "S": 2.6308561725157626,
+   "nrmse": 0.541783103060548,
+   "nrmse_last": 0.541783103060548,
+   "bias": 0.5187347324812164,
+   "amplitude_ratio": 0.8554448958303214,
+   "ccc": 0.8532994734922569,
+   "p95": 0.6243975293542467,
+   "max": 0.6248218514894521,
+   "max_time_index": 0,
+   "max_cell": 29,
+   "score": 0.541783103060548,
+   "verdict": "NOT ALIGNED",
+   "detected": true
+  }
+ },
+ "rule_violations": []
+}

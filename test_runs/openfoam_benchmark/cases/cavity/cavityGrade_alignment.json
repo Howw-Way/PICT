@@ -1,0 +1,227 @@
+{
+ "case": "cavityGrade",
+ "title": "Lid-driven cavity, Re = 10, 20 \u00d7 20 graded",
+ "kind": "transient",
+ "t_start": 0.5,
+ "limits": {
+  "field_nrmse": [
+   0.05,
+   0.1
+  ],
+  "quantity": [
+   0.02,
+   0.05
+  ],
+  "mean_equivalence": [
+   0.05,
+   0.1
+  ]
+ },
+ "overall": {
+  "stock": {
+   "verdict": "NOT ALIGNED",
+   "decided_by": "lid shear force"
+  },
+  "predictor": {
+   "verdict": "CLOSE",
+   "decided_by": "lid shear force"
+  }
+ },
+ "fields": {
+  "velocity": {
+   "unit": "m/s",
+   "openfoam_mesh_error": null,
+   "stock": {
+    "S": 0.2541478956263841,
+    "nrmse": 0.03865975135589778,
+    "nrmse_last": 0.03905511953843743,
+    "bias": 0.0013199588458696683,
+    "amplitude_ratio": 1.00391597143661,
+    "ccc": 0.9992556330879572,
+    "p95": 0.06378619309398803,
+    "max": 0.5361840670676036,
+    "max_time_index": 73,
+    "max_cell": 399,
+    "max_position": [
+     0.09827475229004999,
+     0.09827475229004999
+    ],
+    "score": 0.03905511953843743,
+    "verdict": "ALIGNED"
+   },
+   "predictor": {
+    "S": 0.2541478956263841,
+    "nrmse": 0.029772603556159856,
+    "nrmse_last": 0.029763145920429113,
+    "bias": 0.0012668867121877,
+    "amplitude_ratio": 0.9993694059834046,
+    "ccc": 0.9995565168249786,
+    "p95": 0.012731797475831834,
+    "max": 0.5354325799080936,
+    "max_time_index": 4,
+    "max_cell": 399,
+    "max_position": [
+     0.09827475229004999,
+     0.09827475229004999
+    ],
+    "score": 0.029772603556159856,
+    "verdict": "ALIGNED"
+   }
+  },
+  "pressure": {
+   "unit": "m\u00b2/s\u00b2",
+   "openfoam_mesh_error": null,
+   "stock": {
+    "S": 0.5756237915803323,
+    "nrmse": 0.0682506764657752,
+    "nrmse_last": 0.06787808775019559,
+    "bias": 1.0149260209977e-17,
+    "amplitude_ratio": 1.0442744894887759,
+    "ccc": 0.99777176067099,
+    "p95": 0.12459317619732765,
+    "max": 0.5825583561686204,
+    "max_time_index": 0,
+    "max_cell": 388,
+    "max_position": [
+     0.09468613398899998,
+     0.09468613398899998
+    ],
+    "score": 0.0682506764657752,
+    "verdict": "CLOSE"
+   },
+   "predictor": {
+    "S": 0.5756237915803323,
+    "nrmse": 0.04082005978374917,
+    "nrmse_last": 0.03959978836438718,
+    "bias": 3.48923125469719e-18,
+    "amplitude_ratio": 0.9757578521464959,
+    "ccc": 0.9991464195530436,
+    "p95": 0.018317384958699154,
+    "max": 0.6345278246206713,
+    "max_time_index": 61,
+    "max_cell": 399,
+    "max_position": [
+     0.09827475229004999,
+     0.09827475229004999
+    ],
+    "score": 0.04082005978374917,
+    "verdict": "ALIGNED"
+   }
+  }
+ },
+ "quantities": {
+  "kinetic energy": {
+   "unit": "m\u00b2/s\u00b2",
+   "reference": null,
+   "independent_of_field": false,
+   "stock": {
+    "OpenFOAM": 0.03229180229355672,
+    "PICT": 0.03258218572766505,
+    "rel_diff": 0.008992481480857819,
+    "score": 0.008992481480857819,
+    "verdict": "ALIGNED"
+   },
+   "predictor": {
+    "OpenFOAM": 0.03229180229355672,
+    "PICT": 0.032245935486402415,
+    "rel_diff": -0.001420385481657033,
+    "score": 0.001420385481657033,
+    "verdict": "ALIGNED"
+   }
+  },
+  "lid shear force": {
+   "unit": "m\u00b3/s\u00b2",
+   "reference": null,
+   "independent_of_field": true,
+   "stock": {
+    "OpenFOAM": 0.14067162686542017,
+    "PICT": 0.1477712062420991,
+    "rel_diff": 0.050469163788594444,
+    "score": 0.050469163788594444,
+    "verdict": "NOT ALIGNED"
+   },
+   "predictor": {
+    "OpenFOAM": 0.14067162686542017,
+    "PICT": 0.14496345343546005,
+    "rel_diff": 0.030509539597106127,
+    "score": 0.030509539597106127,
+    "verdict": "CLOSE"
+   }
+  },
+  "vortex strength": {
+   "unit": "m\u00b2/s",
+   "reference": null,
+   "independent_of_field": false,
+   "stock": {
+    "OpenFOAM": 0.009969414418071056,
+    "PICT": 0.010134170332919148,
+    "rel_diff": 0.016526137638480293,
+    "score": 0.016526137638480293,
+    "verdict": "ALIGNED"
+   },
+   "predictor": {
+    "OpenFOAM": 0.009969414418071056,
+    "PICT": 0.009980423030228187,
+    "rel_diff": 0.0011042385937107436,
+    "score": 0.0011042385937107436,
+    "verdict": "ALIGNED"
+   }
+  },
+  "vortex centre x / d": {
+   "unit": "",
+   "reference": null,
+   "independent_of_field": false,
+   "stock": {
+    "OpenFOAM": 0.5166596461957639,
+    "PICT": 0.5167793946716668,
+    "rel_diff": 0.00011974847590290327,
+    "score": 0.00011974847590290327,
+    "verdict": "ALIGNED"
+   },
+   "predictor": {
+    "OpenFOAM": 0.5166596461957639,
+    "PICT": 0.5165341531052597,
+    "rel_diff": -0.00012549309050413626,
+    "score": 0.00012549309050413626,
+    "verdict": "ALIGNED"
+   }
+  },
+  "vortex centre y / d": {
+   "unit": "",
+   "reference": null,
+   "independent_of_field": false,
+   "stock": {
+    "OpenFOAM": 0.7640831232002199,
+    "PICT": 0.7610457428435335,
+    "rel_diff": -0.0030373803566863256,
+    "score": 0.0030373803566863256,
+    "verdict": "ALIGNED"
+   },
+   "predictor": {
+    "OpenFOAM": 0.7640831232002199,
+    "PICT": 0.7639267439018302,
+    "rel_diff": -0.0001563792983896306,
+    "score": 0.0001563792983896306,
+    "verdict": "ALIGNED"
+   }
+  }
+ },
+ "controls": {
+  "Re = 100 instead of 10": {
+   "S": 0.25413280928630094,
+   "nrmse": 0.23668178372965365,
+   "nrmse_last": 0.23668178372965365,
+   "bias": 0.0004767488824575043,
+   "amplitude_ratio": 0.9906256722157476,
+   "ccc": 0.9717270724323721,
+   "p95": 0.47442380128891004,
+   "max": 0.6437534107576192,
+   "max_time_index": 0,
+   "max_cell": 358,
+   "score": 0.23668178372965365,
+   "verdict": "NOT ALIGNED",
+   "detected": true
+  }
+ },
+ "rule_violations": []
+}
